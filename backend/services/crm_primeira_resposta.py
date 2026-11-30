@@ -15,8 +15,11 @@ horas — nada de texto, nada de telefone:
 
 Quem conta como pessoa (o mesmo «humano» de `metricas_atendimento`): `role="agent"` — resposta pelo painel ou pelo
 celular (fromMe do número). NÃO contam: a IA (`assistant`), as automações (follow-up, callback, lembrete, envio
-proativo do CRM — todas gravadas como `assistant`), o DISPARO em lote (`agent` com «Disparo · …» em `model_used`) e o
-MODELO da «Nova conversa com modelo» (`agent` com «Modelo · …»): modelo é texto pronto, não resposta. O `member_id`
+proativo do CRM — todas gravadas como `assistant`) e o DISPARO em lote (`agent` com «Disparo · …» em `model_used`):
+é campanha, não resposta àquele lead — e o envio de modelo pelo ERP também sai com essa marca. CONTA o MODELO da
+«Nova conversa com modelo» (`agent` com «Modelo · …», gravado só por `routes/whatsapp_oficial.py`, quando uma pessoa
+manda): é a consultora respondendo tarde, fora da janela de 24h, onde o WhatsApp exige modelo (correção do dono,
+30/11 — tirá-lo deixava o lead fora da base e o número melhor do que é). O `member_id`
 NÃO é exigido: o dono entra no painel como tenant, sem membro, e a resposta dele é de pessoa (medido em 30/11, 60
 dias: CCDA 32 respostas `agent` sem membro no número oficial, todas sem wamid nem fromMe — saíram pelo painel; M7 217
 assim em outubro, nenhuma depois de 25/10, e nenhuma muda os leads de novembro).
@@ -46,7 +49,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 
 from models import TaAgent, TaConversation, TaMessageLog, TaRuntimeParam
-from services.disparo_oficial import MARCA_DISPARO, MARCA_MODELO, chave_tolerante
+from services.disparo_oficial import MARCA_DISPARO, chave_tolerante
 from services.historico_contato import chave_do_contato
 
 logger = logging.getLogger(__name__)
@@ -76,8 +79,9 @@ def ligado() -> bool:
 
 
 def e_resposta_humana(role: str | None, model_used: str | None) -> bool:
-    """Mensagem de uma pessoa da equipe. Disparo e modelo são `agent` mas são texto pronto, não resposta. Puro."""
-    return role == HUMANO and not (model_used or "").startswith((MARCA_DISPARO, MARCA_MODELO))
+    """Mensagem de uma pessoa da equipe. O disparo em lote é `agent` mas é campanha, não resposta; o modelo da «Nova
+    conversa» (`MARCA_MODELO`) é uma pessoa respondendo fora da janela de 24h e CONTA. Puro."""
+    return role == HUMANO and not (model_used or "").startswith(MARCA_DISPARO)
 
 
 def chave_contato(external_id: str | None, kind: str | None) -> str:

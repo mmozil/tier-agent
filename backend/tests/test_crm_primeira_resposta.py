@@ -24,7 +24,8 @@ def test_so_a_pessoa_da_equipe_conta():
     assert not e_resposta_humana("user", None)  # o próprio contato
     assert not e_resposta_humana("note", None)  # nota interna
     assert not e_resposta_humana("agent", "Disparo · boas_vindas")  # disparo em lote: texto pronto
-    assert not e_resposta_humana("agent", "Modelo · retomar_contato")  # modelo da «Nova conversa»: texto pronto
+    # o modelo da «Nova conversa» é uma pessoa respondendo fora da janela de 24h: CONTA (correção do dono, 30/11)
+    assert e_resposta_humana("agent", "Modelo · retomar_contato")
 
 
 def test_mesmo_contato_por_qualquer_numero():
@@ -47,15 +48,27 @@ def test_resposta_pelo_celular_da_consultora_conta():
     assert par_da_conversa(CARD, msgs) == (T0, T0 + 30 * MIN)
 
 
-def test_ia_disparo_e_modelo_nao_respondem():
+def test_ia_e_disparo_em_lote_nao_respondem():
     msgs = [
         _m(CARD, 1, "user", 0),
         _m(CARD, 2, "assistant", 1),
         _m(CARD, 3, "agent", 5, "Disparo · lembrete"),
-        _m(CELULAR, 4, "agent", 10, "Modelo · retomar"),
     ]
     assert par_da_conversa(CARD, msgs) == (T0, None)
     assert par_da_conversa(CARD, msgs + [_m(CELULAR, 5, "agent", 600)]) == (T0, T0 + 600 * MIN)
+
+
+def test_modelo_da_nova_conversa_manual_conta_como_resposta_tardia():
+    # passou a janela de 24h: a consultora só consegue responder com modelo — é resposta dela, tarde
+    um_dia_e_meio = 36 * 60
+    msgs = [
+        _m(CARD, 1, "user", 0),
+        _m(CARD, 2, "assistant", 1),
+        _m(CARD, 3, "agent", 30, "Disparo · campanha_novembro"),  # campanha antes: não conta
+        _m(CARD, 4, "agent", um_dia_e_meio, "Modelo · retomar_contato"),
+        _m(CELULAR, 5, "agent", um_dia_e_meio + 60),
+    ]
+    assert par_da_conversa(CARD, msgs) == (T0, T0 + um_dia_e_meio * MIN)
 
 
 def test_fala_da_pessoa_antes_da_chegada_nao_e_resposta():
