@@ -384,6 +384,38 @@ async def enviar_historico_whatsapp(*, agent_tenant_id: int, eventos: list[dict]
     return r.json()
 
 
+# ── 1ª resposta humana ao lead (30/11/2026, M7, regra 18.3) ─────────────────────────
+# Por conversa com card: a hora da 1ª mensagem do contato e a da 1ª mensagem de uma pessoa da equipe.
+# Só ids e horas — nunca texto nem telefone. Ver services/crm_primeira_resposta.py.
+
+
+async def enviar_primeira_resposta(*, agent_tenant_id: int, itens: list[dict], timeout: float = 20.0) -> dict:
+    """Leva os pares ao CRM (upsert do lado de lá: nunca apaga, a resposta só troca por uma mais cedo).
+    `{"nao_vinculado": True}` quando o tenant não tem conta no CRM — mesmo tratamento do histórico."""
+    base, headers = _base_e_headers()
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as cli:
+            r = await cli.post(
+                f"{base}/api/tier-empresas/vendas/crm/agent/primeira-resposta",
+                json={"agent_tenant_id": agent_tenant_id, "itens": itens},
+                headers=headers,
+            )
+    except httpx.HTTPError as e:
+        raise ErpCrmError(f"Falha de rede ao gravar a 1ª resposta no CRM: {e}") from e
+    if r.status_code == 404:
+        # «Not Found» = o CRM ainda sem a rota (deploy fora de ordem): tenta de novo. Só o «não vinculado» é final.
+        try:
+            detalhe = str(r.json().get("detail") or "")
+        except Exception:  # noqa: BLE001
+            detalhe = ""
+        if "vinculado" in detalhe.lower():
+            return {"nao_vinculado": True}
+        raise ErpCrmError(f"CRM sem a rota da 1ª resposta (404 {detalhe or 'Not Found'})")
+    if r.status_code >= 400:
+        raise _erro_do_erp(r)
+    return r.json()
+
+
 # ── Troca de conta (12/11/2026) ────────────────────────────────────────────────────
 # A pessoa que entra no Agent pode estar em várias contas (o Rodrigo: a dele, o CCDA e a M7). Quem
 # sabe quais e com que papel é o CRM; o Agent pergunta e o CRM gera a entrada da conta escolhida com

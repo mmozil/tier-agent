@@ -899,6 +899,23 @@ async def crm_historico_whatsapp_job() -> None:
         logger.exception("crm_historico_whatsapp_job falhou")
 
 
+async def crm_primeira_resposta_job() -> None:
+    """A cada 15 min: a hora da 1ª mensagem do contato e a da 1ª mensagem de uma PESSOA da equipe, por conversa
+    com card, para o CRM medir a 1ª resposta humana (30/11/2026, M7, regra 18.3). Desligado sem a env
+    `CRM_PRIMEIRA_RESPOSTA_ATIVA` — aí a rodada termina sem consulta. Regras em services/crm_primeira_resposta.py."""
+    try:
+        from services import crm_primeira_resposta
+
+        if not crm_primeira_resposta.ligado():
+            return
+        async with db_context() as db:
+            r = await crm_primeira_resposta.rodar_ciclo(db)
+        if r.get("itens") or r.get("falhas"):
+            logger.info("crm_primeira_resposta: %s", r)
+    except Exception:
+        logger.exception("crm_primeira_resposta_job falhou")
+
+
 async def _job_lock(name: str, ttl: int) -> bool:
     """Lock Redis por tick — com >1 worker, só quem pega o lock roda o job.
     TTL < intervalo do job → próximo tick re-disputa (auto-recupera se 1 worker cai).
@@ -991,6 +1008,14 @@ def init_scheduler() -> AsyncIOScheduler:
         _locked(crm_historico_whatsapp_job, "crm_historico_whatsapp", 100),
         trigger=IntervalTrigger(seconds=120),
         id="crm_historico_whatsapp",
+        replace_existing=True,
+        max_instances=1,
+    )
+    # 1ª rodada 15 min depois de subir (o IntervalTrigger não dispara no start): nunca no startup.
+    sched.add_job(
+        _locked(crm_primeira_resposta_job, "crm_primeira_resposta", 850),
+        trigger=IntervalTrigger(seconds=900),
+        id="crm_primeira_resposta",
         replace_existing=True,
         max_instances=1,
     )

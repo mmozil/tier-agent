@@ -116,6 +116,10 @@ class Settings(BaseSettings):
     # automaticamente. DORMENTE por padrão (conservador: não floodar o CRM). Ligar
     # por ambiente via env TIER_ERP_AUTO_CRM=1. O botão manual (Fase 1) não depende disto.
     tier_erp_auto_crm: bool = False
+    # 30/11/2026 (M7, regra 18.3) — manda ao CRM, por conversa com card, a hora da 1ª mensagem do contato e a da
+    # 1ª mensagem de uma pessoa da equipe (só ids e horas). DESLIGADO: ligar por env CRM_PRIMEIRA_RESPOSTA_ATIVA=1
+    # DEPOIS que o CRM tiver a rota `/crm/agent/primeira-resposta`. Ver services/crm_primeira_resposta.py.
+    crm_primeira_resposta_ativa: bool = False
 
     @property
     def is_production(self) -> bool:
