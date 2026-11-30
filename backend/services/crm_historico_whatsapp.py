@@ -177,6 +177,9 @@ async def rodar_ciclo(db) -> dict:
     if not erp_crm_client.integracao_ativa():
         return {"levados": 0}
     itens = await _modelos_pendentes(db) + await _callbacks_pendentes(db)
+    # 30/11/2026 (revisão): a leitura vira lista de dicts e a transação fecha ANTES de falar com o ERP — esperando o
+    # HTTP com ela aberta, o `ALTER TABLE` da subida do Agent entrava na fila atrás e travava as consultas de mensagem.
+    await db.rollback()
     if not itens:
         return {"levados": 0}
     por_tenant: dict[int, list[dict]] = defaultdict(list)

@@ -42,3 +42,62 @@ def test_nome_do_modelo_vai_no_evento():
     assert nome_do_modelo("Modelo · visita_perdida_reagendar", None) == "visita_perdida_reagendar"
     assert nome_do_modelo("Callback · passo-3", None) is None
     assert nome_do_modelo(None, None) is None
+
+
+# ── revisão 30/11: a leitura fecha a transação ANTES de falar com o ERP ────────────────────────────────────────
+def test_nenhuma_transacao_aberta_enquanto_espera_o_erp(monkeypatch):
+    import asyncio
+    from datetime import datetime
+
+    from services import crm_historico_whatsapp as CH
+    from services import erp_crm_client
+
+    class Sessao:
+        aberta = False
+
+        async def execute(self, *_a, **_k):
+            self.aberta = True
+
+        async def rollback(self):
+            self.aberta = False
+
+        async def commit(self):
+            self.aberta = False
+
+    db = Sessao()
+    item = {
+        "id": 1,
+        "wamid": "w1",
+        "ordem": 2,
+        "levado": -1,
+        "tenant_id": 17,
+        "telefone": "5511987654321",
+        "origem": "Disparo",
+        "texto": "x",
+        "enviada_em": datetime(2026, 11, 10, 12),
+        "status_em": None,
+        "erro_codigo": None,
+        "erro": None,
+        "modelo": None,
+    }
+
+    async def pendentes(sessao):
+        await sessao.execute()
+        return [item]
+
+    async def nada(sessao):
+        await sessao.execute()
+        return []
+
+    vistos = []
+
+    async def enviar(**_k):
+        vistos.append(db.aberta)
+        return {"gravados": 1}
+
+    monkeypatch.setattr(CH, "_modelos_pendentes", pendentes)
+    monkeypatch.setattr(CH, "_callbacks_pendentes", nada)
+    monkeypatch.setattr(erp_crm_client, "integracao_ativa", lambda: True)
+    monkeypatch.setattr(erp_crm_client, "enviar_historico_whatsapp", enviar)
+    assert asyncio.run(CH.rodar_ciclo(db)) == {"levados": 1}
+    assert vistos == [False]

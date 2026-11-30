@@ -389,6 +389,33 @@ async def enviar_historico_whatsapp(*, agent_tenant_id: int, eventos: list[dict]
 # Só ids e horas — nunca texto nem telefone. Ver services/crm_primeira_resposta.py.
 
 
+async def criacao_dos_cards(*, agent_tenant_id: int, oportunidade_ids: list[int], timeout: float = 20.0) -> dict:
+    """`{"criados": {"<id do card>": "<criação, UTC ISO>"}}` — a janela do card na 1ª resposta (30/11/2026). Card
+    apagado ou de outra conta fica de fora. `{"nao_vinculado": True}` no 404 de tenant sem conta; o 404 de rota
+    ausente (CRM ainda sem ela) sobe como erro para a rodada tentar de novo."""
+    base, headers = _base_e_headers()
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as cli:
+            r = await cli.post(
+                f"{base}/api/tier-empresas/vendas/crm/agent/cards-criados",
+                json={"agent_tenant_id": agent_tenant_id, "oportunidade_ids": oportunidade_ids},
+                headers=headers,
+            )
+    except httpx.HTTPError as e:
+        raise ErpCrmError(f"Falha de rede ao ler a criação dos cards no CRM: {e}") from e
+    if r.status_code == 404:
+        try:
+            detalhe = str(r.json().get("detail") or "")
+        except Exception:  # noqa: BLE001
+            detalhe = ""
+        if "vinculado" in detalhe.lower():
+            return {"nao_vinculado": True}
+        raise ErpCrmError(f"CRM sem a rota da criação dos cards (404 {detalhe or 'Not Found'})")
+    if r.status_code >= 400:
+        raise _erro_do_erp(r)
+    return r.json()
+
+
 async def enviar_primeira_resposta(*, agent_tenant_id: int, itens: list[dict], timeout: float = 20.0) -> dict:
     """Leva os pares ao CRM (upsert do lado de lá: nunca apaga, a resposta só troca por uma mais cedo).
     `{"nao_vinculado": True}` quando o tenant não tem conta no CRM — mesmo tratamento do histórico."""
