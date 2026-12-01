@@ -354,13 +354,16 @@ const F_DATA_HORA = new Intl.DateTimeFormat("pt-BR", {
 const F_HORA = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ_SP, hour: "2-digit", minute: "2-digit" });
 const F_SEMANA_UTC = new Intl.DateTimeFormat("pt-BR", { weekday: "long", timeZone: "UTC" });
 
-/** «Hoje» e «este ano» em Brasília, recalculados no máximo 1 vez por minuto (não por linha da lista). */
-let _hojeSP = { em: 0, dia: "", ano: "" };
+/** «Hoje» e «este ano» em Brasília, recalculados a cada MINUTO do relógio (não por linha da lista).
+ *  Pela troca de minuto, e não por «60 s depois»: a meia-noite de Brasília cai na virada de um
+ *  minuto, então o «Ontem» troca na hora certa — e relógio que volta (acerto de hora) também renova. */
+let _hojeSP = { minuto: -1, dia: "", ano: "" };
 function hojeSP(): { dia: string; ano: string } {
   const agora = Date.now();
-  if (agora - _hojeSP.em > 60_000) {
+  const minuto = Math.floor(agora / 60_000);
+  if (minuto !== _hojeSP.minuto) {
     const d = new Date(agora);
-    _hojeSP = { em: agora, dia: F_AAAA_MM_DD.format(d), ano: F_ANO.format(d) };
+    _hojeSP = { minuto, dia: F_AAAA_MM_DD.format(d), ano: F_ANO.format(d) };
   }
   return _hojeSP;
 }
@@ -456,7 +459,9 @@ function diasAtras(dia: string): number {
 /** «2026-11-25» → «Quarta-feira». */
 function diaDaSemana(dia: string): string {
   const [a, mm, dd] = dia.split("-").map(Number);
-  const semana = F_SEMANA_UTC.format(new Date(Date.UTC(a, mm - 1, dd, 12)));
+  const quando = new Date(Date.UTC(a, mm - 1, dd, 12));
+  if (!Number.isFinite(quando.getTime())) return ""; // o formatador guardado dá erro com data inválida
+  const semana = F_SEMANA_UTC.format(quando);
   return `${semana.charAt(0).toUpperCase()}${semana.slice(1)}`;
 }
 
