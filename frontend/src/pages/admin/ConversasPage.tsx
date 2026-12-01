@@ -337,9 +337,37 @@ const PERIODOS: { value: ModoPeriodo; label: string }[] = [
   { value: "datas", label: "Escolher datas" },
 ];
 
+/* 01/12/2026 — os formatadores de data nascem UMA vez. `toLocaleString(…, { timeZone })` cria um
+ * formatador novo a cada chamada, e a tela inteira se redesenha a cada tecla na caixa de resposta:
+ * com 200 conversas e as mensagens abertas eram ~2 mil formatadores por tecla, ~80% do tempo dela
+ * (perfil de CPU). O Augusto (CCDA) via a letra aparecer bem depois de digitar. Mesmo texto de saída. */
+const TZ_SP = "America/Sao_Paulo";
+const F_AAAA_MM_DD = new Intl.DateTimeFormat("en-CA", { timeZone: TZ_SP }); // 2026-11-27
+const F_HOJE_SV = new Intl.DateTimeFormat("sv-SE", { timeZone: TZ_SP }); // 2026-11-27
+const F_ANO = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ_SP, year: "numeric" });
+const F_DD_MM = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ_SP, day: "2-digit", month: "2-digit" });
+const F_DD_MM_AA = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ_SP, day: "2-digit", month: "2-digit", year: "2-digit" });
+const F_DATA = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ_SP, day: "2-digit", month: "2-digit", year: "numeric" });
+const F_DATA_HORA = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: TZ_SP, day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
+});
+const F_HORA = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ_SP, hour: "2-digit", minute: "2-digit" });
+const F_SEMANA_UTC = new Intl.DateTimeFormat("pt-BR", { weekday: "long", timeZone: "UTC" });
+
+/** «Hoje» e «este ano» em Brasília, recalculados no máximo 1 vez por minuto (não por linha da lista). */
+let _hojeSP = { em: 0, dia: "", ano: "" };
+function hojeSP(): { dia: string; ano: string } {
+  const agora = Date.now();
+  if (agora - _hojeSP.em > 60_000) {
+    const d = new Date(agora);
+    _hojeSP = { em: agora, dia: F_AAAA_MM_DD.format(d), ano: F_ANO.format(d) };
+  }
+  return _hojeSP;
+}
+
 /** Hoje no Brasil, como AAAA-MM-DD — não o dia do relógio de quem abre a tela. */
 function hojeNoBrasil(): string {
-  return new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+  return F_HOJE_SV.format(new Date());
 }
 
 function somaDias(dia: string, n: number): string {
@@ -381,12 +409,12 @@ function rotuloDoPeriodo(p: Periodo): string {
 function fmtCriada(iso: string): { curta: string; longa: string } {
   const norm = /[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`;
   const dt = new Date(norm);
-  const tz = { timeZone: "America/Sao_Paulo" } as const;
-  const ano = dt.toLocaleDateString("pt-BR", { ...tz, year: "numeric" });
-  const doAno = ano === new Date().toLocaleDateString("pt-BR", { ...tz, year: "numeric" });
+  // o formatador guardado dá erro com data inválida (o toLocaleString devolvia «Invalid Date»)
+  if (!Number.isFinite(dt.getTime())) return { curta: "—", longa: "—" };
+  const doAno = F_ANO.format(dt) === hojeSP().ano;
   return {
-    curta: dt.toLocaleDateString("pt-BR", { ...tz, day: "2-digit", month: "2-digit", ...(doAno ? {} : { year: "2-digit" }) }),
-    longa: dt.toLocaleString("pt-BR", { ...tz, day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }),
+    curta: (doAno ? F_DD_MM : F_DD_MM_AA).format(dt),
+    longa: F_DATA_HORA.format(dt),
   };
 }
 
@@ -396,9 +424,7 @@ function fmtCompleta(iso: string | null): string {
   const norm = /[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`;
   const d = new Date(norm);
   if (!Number.isFinite(d.getTime())) return iso;
-  const tz = { timeZone: "America/Sao_Paulo" } as const;
-  const data = d.toLocaleDateString("pt-BR", { ...tz, day: "2-digit", month: "2-digit", year: "numeric" });
-  return `${data} às ${d.toLocaleTimeString("pt-BR", { ...tz, hour: "2-digit", minute: "2-digit" })}`;
+  return `${F_DATA.format(d)} às ${F_HORA.format(d)}`;
 }
 
 /** 16/11/2026 — a Meta só aceita texto livre até 24 h depois da última mensagem DO CONTATO. */
@@ -416,21 +442,21 @@ function diaDaMensagem(iso: string | null): string {
   const norm = /[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`;
   const d = new Date(norm);
   if (!Number.isFinite(d.getTime())) return "";
-  return d.toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+  return F_AAAA_MM_DD.format(d);
 }
 
 /** Quantos dias de CALENDÁRIO, em Brasília, separam «2026-11-15» de hoje: 0 = hoje, 1 = ontem.
  *  Dia de calendário, não «24 h atrás»: 23:50 de ontem é «Ontem» às 00:05 de hoje. */
 function diasAtras(dia: string): number {
   const [a1, m1, d1] = dia.split("-").map(Number);
-  const [a2, m2, d2] = diaDaMensagem(new Date().toISOString()).split("-").map(Number);
+  const [a2, m2, d2] = hojeSP().dia.split("-").map(Number);
   return Math.round((Date.UTC(a2, m2 - 1, d2) - Date.UTC(a1, m1 - 1, d1)) / 86400000);
 }
 
 /** «2026-11-25» → «Quarta-feira». */
 function diaDaSemana(dia: string): string {
   const [a, mm, dd] = dia.split("-").map(Number);
-  const semana = new Date(Date.UTC(a, mm - 1, dd, 12)).toLocaleDateString("pt-BR", { weekday: "long", timeZone: "UTC" });
+  const semana = F_SEMANA_UTC.format(new Date(Date.UTC(a, mm - 1, dd, 12)));
   return `${semana.charAt(0).toUpperCase()}${semana.slice(1)}`;
 }
 
@@ -497,7 +523,7 @@ function fmtTime(iso: string | null): string {
   if (!iso) return "";
   try {
     const norm = /[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`;
-    return new Date(norm).toLocaleString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" });
+    return F_HORA.format(new Date(norm));
   } catch {
     return "";
   }
@@ -2170,14 +2196,17 @@ export default function ConversasPage() {
                         <p className={`min-w-0 flex-1 truncate text-[12.5px] ${FC.sub}`}>
                           {c.last_preview || <span className="italic text-[#262626]/30 dark:text-white/30">Sem prévia</span>}
                         </p>
-                        {c.started_at && (
-                          <span
-                            className={`shrink-0 inline-flex items-center gap-1 text-[10.5px] ${FC.mut} tabular-nums`}
-                            title={`Criada em ${fmtCriada(c.started_at).longa}`}
-                          >
-                            <CalendarDays className="w-2.5 h-2.5" /> criada {fmtCriada(c.started_at).curta}
-                          </span>
-                        )}
+                        {c.started_at && (() => {
+                          const criada = fmtCriada(c.started_at); // uma vez por linha, não duas
+                          return (
+                            <span
+                              className={`shrink-0 inline-flex items-center gap-1 text-[10.5px] ${FC.mut} tabular-nums`}
+                              title={`Criada em ${criada.longa}`}
+                            >
+                              <CalendarDays className="w-2.5 h-2.5" /> criada {criada.curta}
+                            </span>
+                          );
+                        })()}
                         {naoLidas > 0 && (
                           <span
                             className="shrink-0 min-w-[18px] h-[18px] px-1.5 rounded-full bg-[#003083] dark:bg-[#5b9bff] text-white dark:text-[#0c0e12] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center"
