@@ -257,3 +257,48 @@ def test_botao_de_cima_soma_com_a_lateral(s):
     assert _ids(s, fila="nao_lidas", leitura="nao_lidas") == [2]
     # contraditório (lateral «Não lidas» + «Lidas»): vazio, sem erro
     assert _ids(s, fila="nao_lidas", leitura="lidas") == []
+
+
+# ── «Marcar como lida» em lote (02/12/2026, o Augusto): todas as não lidas do filtro, ou as escolhidas ──
+_PADRAO_LOTE = dict(
+    agent_id=None, status=None, tag=None, scope=None, view=None, de=None, ate=None, responsavel=None, numero=None,
+    canal=None, agente=None, time_id=None, fila=None, leitura=None, busca=None,
+)  # fmt: skip
+
+
+def _lote(s, ids=None, quem=DONO, **k):
+    body = conversations.MarcarLidasIn(ids=ids)
+    return _rodar(conversations.marcar_lidas(body, **{**_PADRAO_LOTE, **k}, user=SimpleNamespace(**quem), db=_Db(s)))
+
+
+def test_marcar_todas_como_lidas_vale_para_o_filtro_da_tela(s):
+    # com o botão «Lidas» escolhido não há não lida na tela: nada muda
+    assert _lote(s, leitura="lidas")["marcadas"] == 0
+    assert _ids(s, fila="nao_lidas") == [2]
+    # «Tudo»: só a 2 estava não lida — as lidas não são tocadas
+    r = _lote(s)
+    assert r["marcadas"] == 1 and r["ids"] == [2]
+    assert _ids(s, fila="nao_lidas") == []
+    # Lidas + Não lidas continua somando o total
+    assert sorted(_ids(s, fila="lidas")) == sorted(_ids(s))
+
+
+def test_marcar_escolhidas_so_toca_as_escolhidas_nao_lidas_e_da_conta(s, monkeypatch):
+    monkeypatch.setattr(conversations, "_get_owned_conversation", _dona(s))
+    u = SimpleNamespace(**DONO)
+    _rodar(conversations.marcar_nao_lida(1, user=u, db=_Db(s)))
+    assert sorted(_ids(s, fila="nao_lidas")) == [1, 2]
+    # conversa de OUTRA conta no meio das escolhidas: fica como está
+    s.add(TaConversation(
+        id=9, agent_id=99, connector_kind="whatsapp_cloud", external_id="5511900000009@s.whatsapp.net",
+        last_message_at=T0, started_at=T0, msg_count=1, status="active", csat_state="none", priority="none",
+        followup_step=0, tags=[], visto_equipe_em=None,
+    ))  # fmt: skip
+    s.add(_msg(9, "user", 1))
+    s.commit()
+    r = _lote(s, ids=[1, 4, 9])
+    assert r["marcadas"] == 1 and r["ids"] == [1]  # a 4 já era lida; a 9 não é desta conta
+    assert _ids(s, fila="nao_lidas") == [2]
+    assert s.get(TaConversation, 9).visto_equipe_em is None
+    # lista vazia: nada a fazer, sem erro
+    assert _lote(s, ids=[])["marcadas"] == 0

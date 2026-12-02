@@ -6,7 +6,7 @@ import {
   Check, CheckCheck, CircleAlert, MessageSquare, MessageSquareDot, MessageSquarePlus, RefreshCw, X, User, Hand, Bot, CheckCircle2, Trash2, Inbox, ArrowUp,
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
-  CalendarDays, Columns2, Layers, Phone, Pin, PinOff,
+  CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -896,6 +896,21 @@ export default function ConversasPage() {
   const [menuConversa, setMenuConversa] = useState<{ conv: Conversation; x: number; y: number } | null>(null);
   // estável: o menu reinstala os ouvintes e o foco a cada troca desta função
   const fecharMenuConversa = useCallback(() => setMenuConversa(null), []);
+  // 02/12/2026 (o Augusto, «igual ao WhatsApp»): marcar várias como lidas — todas da lista, ou as escolhidas.
+  const [menuLista, setMenuLista] = useState(false);
+  const [selecionando, setSelecionando] = useState(false);
+  const [escolhidas, setEscolhidas] = useState<Set<number>>(() => new Set());
+  const [marcandoLidas, setMarcandoLidas] = useState(false);
+  useEffect(() => {
+    if (!selecionando) return;
+    const sair = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setSelecionando(false);
+      setEscolhidas(new Set());
+    };
+    window.addEventListener("keydown", sair);
+    return () => window.removeEventListener("keydown", sair);
+  }, [selecionando]);
   const [search, setSearch] = useState("");
   // 09/11/2026 (M7): tela estreita. No notebook com o Windows em 125–150% (gente que precisa de
   // letra maior), o Atendimento dentro do CRM tem ~1.000 px: menu 208 + lista 340 + contato 384
@@ -1344,6 +1359,79 @@ export default function ConversasPage() {
     } catch (e) {
       toast.error(erroDaApi(e) || (fixar ? "Não consegui fixar a conversa. Tente de novo." : "Não consegui desafixar. Tente de novo."));
     }
+  }
+
+  // 02/12/2026 (o Augusto: «igual ao WhatsApp») — várias como lidas de uma vez. É o mesmo «visto» da EQUIPE de
+  // abrir a conversa: a bolinha some para todos que a enxergam. O servidor só toca o que a pessoa enxerga e o que
+  // está de fato não lido, e devolve quais marcou.
+  function sairDaSelecao() {
+    setSelecionando(false);
+    setEscolhidas(new Set());
+  }
+
+  function alternarEscolhida(id: number) {
+    setEscolhidas((s) => {
+      const n = new Set(s);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  }
+
+  /** `ids` = as escolhidas (em lotes de 500, o teto do servidor); null = todas as não lidas do `filtro`. */
+  async function enviarLidas(ids: number[] | null, filtro: Record<string, string | number>): Promise<boolean> {
+    setMarcandoLidas(true);
+    try {
+      const lotes: (number[] | null)[] = ids
+        ? Array.from({ length: Math.ceil(ids.length / 500) }, (_, i) => ids.slice(i * 500, i * 500 + 500))
+        : [null];
+      const feitas = new Set<number>();
+      for (const lote of lotes) {
+        const { data } = await api.post<{ marcadas: number; ids: number[] }>(
+          "/conversations/marcar-lidas",
+          lote ? { ids: lote } : {},
+          { params: lote ? {} : filtro },
+        );
+        (data.ids || []).forEach((i) => feitas.add(i));
+      }
+      const n = feitas.size;
+      if (n) mudarConvs((prev) => prev.map((x) => (feitas.has(x.id) && x.nao_lidas ? { ...x, nao_lidas: 0 } : x)));
+      if (n) toast.success(n === 1 ? "1 conversa marcada como lida" : `${n} conversas marcadas como lidas`);
+      else toast(ids ? "Nenhuma das escolhidas estava não lida." : "Nenhuma conversa não lida nesta lista.");
+      load(scope, true);
+      return true;
+    } catch (e) {
+      toast.error(erroDaApi(e) || "Não consegui marcar como lidas. Tente de novo.");
+      return false;
+    } finally {
+      setMarcandoLidas(false);
+    }
+  }
+
+  async function marcarTodasLidas() {
+    setMenuLista(false);
+    if (marcandoLidas) return;
+    // Com pesquisa, vale exatamente o que a tela mostra. Sem pesquisa, o filtro inteiro — inclusive as páginas
+    // que ainda não desceram, como o número de «Não lidas» lá em cima.
+    const daPesquisa = termoDaBusca ? filteredConvs.filter((c) => (c.nao_lidas || 0) > 0).map((c) => c.id) : null;
+    if (daPesquisa && !daPesquisa.length) {
+      toast("Nenhuma conversa não lida nesta pesquisa.");
+      return;
+    }
+    const params = paramsDaLista(scope, viewRef.current);
+    if (!params) return;
+    const filtro = { ...params };
+    delete filtro.limit;
+    const onde = daPesquisa ? "desta pesquisa" : "desta lista";
+    if (!confirm(`Marcar como lidas todas as conversas não lidas ${onde}? Vale para a equipe toda: a bolinha some para todos.`)) return;
+    await enviarLidas(daPesquisa, filtro);
+  }
+
+  async function marcarEscolhidasLidas() {
+    // só as que estão na tela: trocar de filtro no meio da seleção não leva junto o que sumiu da lista
+    const ids = filteredConvs.filter((c) => escolhidas.has(c.id)).map((c) => c.id);
+    if (!ids.length || marcandoLidas) return;
+    if (await enviarLidas(ids, {})) sairDaSelecao();
   }
 
   function acoesDaConversa(c: Conversation): AcaoDaConversa[] {
@@ -2076,6 +2164,30 @@ export default function ConversasPage() {
       >
         <BordaArrastavel iniciar={colLista.iniciar} resetar={colLista.resetar} />
         <div className={`shrink-0 px-4 pt-3.5 pb-2.5 border-b ${FC.hair}`}>
+          {selecionando ? (
+            // seleção, como no WhatsApp: a barra toma o lugar do título até marcar ou cancelar (Esc também sai)
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1 min-w-0">
+                <button onClick={sairDaSelecao} className={`${iconBtn} -ml-1.5`} title="Cancelar a seleção (Esc)" aria-label="Cancelar a seleção">
+                  <X className="w-4 h-4" />
+                </button>
+                <span className="text-[14px] font-medium text-[#262626] dark:text-[#e6e8eb] truncate tabular-nums" aria-live="polite">
+                  {(() => {
+                    const n = filteredConvs.filter((c) => escolhidas.has(c.id)).length;
+                    return n ? `${n} ${n === 1 ? "selecionada" : "selecionadas"}` : "Escolha as conversas";
+                  })()}
+                </span>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={marcarEscolhidasLidas}
+                disabled={marcandoLidas || !filteredConvs.some((c) => escolhidas.has(c.id))}
+              >
+                <CheckCheck className="w-3.5 h-3.5" /> Marcar como lidas
+              </Button>
+            </div>
+          ) : (
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-[15px] font-medium text-[#262626] dark:text-[#e6e8eb] truncate">{navTitle}</h2>
             <div className="flex items-center gap-0.5 shrink-0">
@@ -2145,6 +2257,59 @@ export default function ConversasPage() {
               <button onClick={() => load()} className={iconBtn} title="Atualizar">
                 <RefreshCw className="w-4 h-4" />
               </button>
+              <div className="relative">
+                <button
+                  onClick={() => setMenuLista((v) => !v)}
+                  className={iconBtn}
+                  title="Mais opções da lista"
+                  aria-label="Mais opções da lista"
+                  aria-haspopup="menu"
+                  aria-expanded={menuLista}
+                >
+                  <EllipsisVertical className="w-4 h-4" />
+                </button>
+                {menuLista && (
+                  <>
+                    <div className="fixed inset-0 z-10" onClick={() => setMenuLista(false)} />
+                    <div role="menu" className={`absolute right-0 mt-1 z-20 w-64 bg-white dark:bg-[#16191f] border ${FC.hair} rounded-xl shadow-lg py-1 overflow-hidden`}>
+                      <button
+                        role="menuitem"
+                        onClick={marcarTodasLidas}
+                        disabled={marcandoLidas || leitura === "lidas"}
+                        className="w-full text-left px-3 py-2 flex items-start gap-2.5 text-[13px] text-[#262626] dark:text-[#e6e8eb] hover:bg-black/[0.04] dark:hover:bg-white/[0.04] disabled:opacity-50 disabled:pointer-events-none"
+                      >
+                        <CheckCheck className={`w-4 h-4 mt-0.5 shrink-0 ${FC.mut}`} />
+                        <span className="min-w-0">
+                          Marcar todas como lidas
+                          <span className="block text-[11px] text-[#262626]/[0.5] dark:text-[#8b93a0]">
+                            {leitura === "lidas"
+                              ? "Esta lista só tem conversas lidas"
+                              : termoDaBusca
+                                ? "As não lidas desta pesquisa, para a equipe toda"
+                                : "As não lidas desta lista, para a equipe toda"}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuLista(false);
+                          setMenuConversa(null);
+                          setEscolhidas(new Set());
+                          setSelecionando(true);
+                        }}
+                        className="w-full text-left px-3 py-2 flex items-start gap-2.5 text-[13px] text-[#262626] dark:text-[#e6e8eb] hover:bg-black/[0.04] dark:hover:bg-white/[0.04]"
+                      >
+                        <ListChecks className={`w-4 h-4 mt-0.5 shrink-0 ${FC.mut}`} />
+                        <span className="min-w-0">
+                          Selecionar conversas
+                          <span className="block text-[11px] text-[#262626]/[0.5] dark:text-[#8b93a0]">Escolha quais marcar como lidas</span>
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
               {openConv && (
                 <button onClick={() => alternarLista(true)} className={iconBtn} title="Recolher a lista e dar mais espaço à conversa" aria-label="Recolher a lista">
                   <PanelLeftClose className="w-4 h-4" />
@@ -2152,6 +2317,7 @@ export default function ConversasPage() {
               )}
             </div>
           </div>
+          )}
           {/* busca */}
           <div className="relative mt-2.5">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#262626]/40 dark:text-[#6b7280] pointer-events-none" />
@@ -2312,17 +2478,22 @@ export default function ConversasPage() {
                 const dot = STATUS_META[c.status]?.dot || STATUS_META.active.dot;
                 const naoLidas = selected ? 0 : c.nao_lidas || 0;
                 const menuAberto = menuConversa?.conv.id === c.id;
+                const escolhida = selecionando && escolhidas.has(c.id);
                 return (
                   <div
                     key={c.id}
-                    role="button"
+                    role={selecionando ? "checkbox" : "button"}
+                    aria-checked={selecionando ? escolhida : undefined}
                     tabIndex={0}
-                    onClick={() => openConversation(c)}
+                    onClick={() => (selecionando ? alternarEscolhida(c.id) : openConversation(c))}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        openConversation(c);
+                        if (selecionando) alternarEscolhida(c.id);
+                        else openConversation(c);
+                      } else if (selecionando) {
+                        return;
                       } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
                         e.preventDefault();
                         const r = e.currentTarget.getBoundingClientRect();
@@ -2332,12 +2503,21 @@ export default function ConversasPage() {
                     // botão direito abre o mesmo menu da setinha, como no WhatsApp
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      setMenuConversa({ conv: c, x: e.clientX, y: e.clientY });
+                      if (!selecionando) setMenuConversa({ conv: c, x: e.clientX, y: e.clientY });
                     }}
                     className={`group w-full text-left px-3 py-3 flex items-start gap-3 cursor-pointer transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_#003083] dark:focus-visible:shadow-[inset_0_0_0_2px_#5b9bff] ${
-                      selected ? "bg-[#003083]/[0.06] dark:bg-[#5b9bff]/[0.10]" : "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                      (selecionando ? escolhida : selected) ? "bg-[#003083]/[0.06] dark:bg-[#5b9bff]/[0.10]" : "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
                     }`}
                   >
+                    {selecionando && (
+                      <span className="shrink-0 self-center" aria-hidden>
+                        {escolhida ? (
+                          <SquareCheck className="w-[18px] h-[18px] text-[#003083] dark:text-[#5b9bff]" />
+                        ) : (
+                          <Square className="w-[18px] h-[18px] text-[#262626]/35 dark:text-[#6b7280]" />
+                        )}
+                      </span>
+                    )}
                     <div className="relative shrink-0">
                       <div className="w-9 h-9 rounded-full bg-[#003083]/[0.08] dark:bg-[#5b9bff]/[0.14] flex items-center justify-center text-[13px] font-semibold text-[#003083] dark:text-[#5b9bff]">
                         {(name || "?").trim().charAt(0).toUpperCase()}
@@ -2396,7 +2576,7 @@ export default function ConversasPage() {
                             setMenuConversa(menuAberto ? null : { conv: c, x: r.right - 210, y: r.bottom + 4 });
                           }}
                           onKeyDown={(e) => e.stopPropagation()}
-                          className={`${menuAberto ? "inline-flex" : "hidden group-hover:inline-flex group-focus-within:inline-flex [@media(hover:none)]:inline-flex"} shrink-0 w-5 h-5 -my-0.5 items-center justify-center rounded-md text-[#262626]/50 dark:text-[#8b93a0] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] focus:outline-none focus-visible:shadow-[0_0_0_2px_#003083]`}
+                          className={`${selecionando ? "hidden" : menuAberto ? "inline-flex" : "hidden group-hover:inline-flex group-focus-within:inline-flex [@media(hover:none)]:inline-flex"} shrink-0 w-5 h-5 -my-0.5 items-center justify-center rounded-md text-[#262626]/50 dark:text-[#8b93a0] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] focus:outline-none focus-visible:shadow-[0_0_0_2px_#003083]`}
                         >
                           <ChevronDown className="w-3.5 h-3.5" />
                         </button>

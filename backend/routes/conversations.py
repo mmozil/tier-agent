@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import case, func, or_, select, text
 from sqlalchemy import update as sa_update
@@ -291,45 +291,33 @@ async def resumo_da_lista(
     return filtro_conversas.agrupar_resumo(linhas, canal_por_conector, dict(tuple(n) for n in nomes))
 
 
-@router.get("", response_model=list[ConversationOut])
-async def list_conversations(
-    agent_id: int | None = None,
-    status: str | None = None,
-    tag: str | None = None,
-    scope: str | None = None,  # "mine" | "unassigned" | None (todas)
-    view: str | None = None,  # "mentions" | "participating" (folders Chatwoot)
-    # 09/11/2026 (M7): dia em que a conversa foi CRIADA, no fuso do Brasil (AAAA-MM-DD)…
-    de: date | None = None,
-    ate: date | None = None,
-    # …e quem responde por ela (id da pessoa; 0 = sem responsável). Só vale para quem vê tudo.
-    responsavel: int | None = Query(None, ge=0),
-    # 25/11/2026 (CCDA): os filtros da lateral são do SERVIDOR. A tela filtrava só as 200 carregadas.
-    numero: str | None = Query(None, max_length=80),
-    canal: str | None = Query(None, max_length=32),
-    agente: str | None = Query(None, max_length=160),
-    time_id: int | None = Query(None, alias="time"),
-    fila: Literal["nao_lidas", "lidas", "aguardando", "nao_atendidas"] | None = None,
-    # 02/12/2026 — os botões de cima da lista (Tudo · Não lidas · Lidas · Aguardando), como no WhatsApp. Somam
-    # com a lateral: o número escolhido + «Não lidas» mostra exatamente as que a bolinha do número conta.
-    leitura: Literal["nao_lidas", "lidas", "aguardando"] | None = None,
-    contato: str | None = Query(None, max_length=255),
-    busca: str | None = Query(None, max_length=80),
-    # página seguinte: a última conversa já mostrada
-    antes_de: datetime | None = None,
-    antes_id: int | None = None,
-    limit: int = Query(100, ge=1, le=300),
-    user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    if not user.tenant_id:
-        raise HTTPException(403, "Sem tenant")
-    agent_ids = await _tenant_agent_ids(db, user.tenant_id)
-    if not agent_ids:
-        return []
-
+async def _condicoes_do_filtro(
+    db: AsyncSession,
+    user: CurrentUser,
+    agent_ids: list[int],
+    canal_por_conector: dict,
+    *,
+    scope: str | None,
+    de: date | None,
+    ate: date | None,
+    responsavel: int | None,
+    agent_id: int | None,
+    status: str | None,
+    numero: str | None,
+    canal: str | None,
+    agente: str | None,
+    time_id: int | None,
+    fila: str | None,
+    leitura: str | None,
+    contato: str | None,
+    tag: str | None,
+    view: str | None,
+    busca: str | None,
+) -> list | None:
+    """Tudo que escolhe QUAIS conversas a lista mostra — sem a página e sem o pino. A lista e o «Marcar todas
+    como lidas» partem daqui (02/12/2026), para a ação valer exatamente para o que a tela está mostrando.
+    None = não há conversa nenhuma (pasta de menções de quem não é membro da equipe)."""
     cond = await _condicoes_da_lista(db, user, agent_ids, scope=scope, de=de, ate=ate, responsavel=responsavel)
-    # Rótulo do número por conector (telefone ou label), para a linha e para o filtro por número.
-    canal_por_conector, dono_por_conector = await _rotulos_dos_numeros(db, agent_ids)
     if agent_id is not None:
         if agent_id not in agent_ids:
             raise HTTPException(403, "Agente de outro tenant")
@@ -369,7 +357,7 @@ async def list_conversations(
     # (TaNotification category="mention"). Participantes: atribuídas a mim OU marcado.
     if view in ("mentions", "participating"):
         if not user.member_id:
-            return []
+            return None
         from models import TaNotification
 
         marcado = select(TaNotification.conversation_id).where(
@@ -388,6 +376,55 @@ async def list_conversations(
             )
     if busca and len(busca.strip()) >= 2:
         cond.append(TaConversation.id.in_(await _ids_da_busca(db, user, cond, busca.strip())))
+    return cond
+
+
+@router.get("", response_model=list[ConversationOut])
+async def list_conversations(
+    agent_id: int | None = None,
+    status: str | None = None,
+    tag: str | None = None,
+    scope: str | None = None,  # "mine" | "unassigned" | None (todas)
+    view: str | None = None,  # "mentions" | "participating" (folders Chatwoot)
+    # 09/11/2026 (M7): dia em que a conversa foi CRIADA, no fuso do Brasil (AAAA-MM-DD)…
+    de: date | None = None,
+    ate: date | None = None,
+    # …e quem responde por ela (id da pessoa; 0 = sem responsável). Só vale para quem vê tudo.
+    responsavel: int | None = Query(None, ge=0),
+    # 25/11/2026 (CCDA): os filtros da lateral são do SERVIDOR. A tela filtrava só as 200 carregadas.
+    numero: str | None = Query(None, max_length=80),
+    canal: str | None = Query(None, max_length=32),
+    agente: str | None = Query(None, max_length=160),
+    time_id: int | None = Query(None, alias="time"),
+    fila: Literal["nao_lidas", "lidas", "aguardando", "nao_atendidas"] | None = None,
+    # 02/12/2026 — os botões de cima da lista (Tudo · Não lidas · Lidas · Aguardando), como no WhatsApp. Somam
+    # com a lateral: o número escolhido + «Não lidas» mostra exatamente as que a bolinha do número conta.
+    leitura: Literal["nao_lidas", "lidas", "aguardando"] | None = None,
+    contato: str | None = Query(None, max_length=255),
+    busca: str | None = Query(None, max_length=80),
+    # página seguinte: a última conversa já mostrada
+    antes_de: datetime | None = None,
+    antes_id: int | None = None,
+    limit: int = Query(100, ge=1, le=300),
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    agent_ids = await _tenant_agent_ids(db, user.tenant_id)
+    if not agent_ids:
+        return []
+
+    # Rótulo do número por conector (telefone ou label), para a linha e para o filtro por número.
+    canal_por_conector, dono_por_conector = await _rotulos_dos_numeros(db, agent_ids)
+    cond = await _condicoes_do_filtro(
+        db, user, agent_ids, canal_por_conector,
+        scope=scope, de=de, ate=ate, responsavel=responsavel, agent_id=agent_id, status=status, numero=numero,
+        canal=canal, agente=agente, time_id=time_id, fila=fila, leitura=leitura, contato=contato, tag=tag,
+        view=view, busca=busca,
+    )  # fmt: skip
+    if cond is None:
+        return []
     # 02/12/2026 — as fixadas desta pessoa: no topo da PRIMEIRA página, se cabem no filtro (em «Não lidas», só
     # se não lidas), e fora de todas as páginas, para nunca aparecerem duas vezes. A página normal encolhe na
     # mesma conta, então «tem mais» (página cheia) continua dizendo a verdade.
@@ -564,6 +601,70 @@ async def marcar_visto(
     conv.visto_equipe_em = datetime.utcnow()
     await db.commit()
     return {"ok": True, "visto_equipe_em": conv.visto_equipe_em.isoformat()}
+
+
+class MarcarLidasIn(BaseModel):
+    # as escolhidas na lista (modo «Selecionar conversas»); sem `ids`, TODAS as não lidas do filtro da tela
+    ids: list[int] | None = Field(default=None, max_length=500)
+
+
+@router.post("/marcar-lidas", response_model=dict)
+async def marcar_lidas(
+    body: MarcarLidasIn,
+    # os mesmos filtros da lista (sem página): «Marcar todas como lidas» vale para o que a tela está mostrando
+    agent_id: int | None = None,
+    status: str | None = None,
+    tag: str | None = None,
+    scope: str | None = None,
+    view: str | None = None,
+    de: date | None = None,
+    ate: date | None = None,
+    responsavel: int | None = Query(None, ge=0),
+    numero: str | None = Query(None, max_length=80),
+    canal: str | None = Query(None, max_length=32),
+    agente: str | None = Query(None, max_length=160),
+    time_id: int | None = Query(None, alias="time"),
+    fila: Literal["nao_lidas", "lidas", "aguardando", "nao_atendidas"] | None = None,
+    leitura: Literal["nao_lidas", "lidas", "aguardando"] | None = None,
+    busca: str | None = Query(None, max_length=80),
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """«Marcar como lida» de várias de uma vez, como no WhatsApp (02/12/2026, o Augusto): as escolhidas, ou todas as
+    não lidas do filtro da tela. É o mesmo «visto» da EQUIPE do `/visto` — vale para todos que enxergam a conversa.
+    Só toca o que a pessoa enxerga (a régua da lista) e só o que está de fato não lido."""
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    agent_ids = await _tenant_agent_ids(db, user.tenant_id)
+    if not agent_ids or (body.ids is not None and not body.ids):
+        return {"ok": True, "marcadas": 0, "ids": []}
+    if body.ids is not None:
+        cond = [
+            TaConversation.id.in_(body.ids),
+            TaConversation.agent_id.in_(agent_ids),
+            await visao.filtro_para(db, user),
+        ]
+    else:
+        canal_por_conector, _ = await _rotulos_dos_numeros(db, agent_ids)
+        cond = await _condicoes_do_filtro(
+            db, user, agent_ids, canal_por_conector,
+            scope=scope, de=de, ate=ate, responsavel=responsavel, agent_id=agent_id, status=status, numero=numero,
+            canal=canal, agente=agente, time_id=time_id, fila=fila, leitura=leitura, contato=None, tag=tag,
+            view=view, busca=busca,
+        )  # fmt: skip
+        if cond is None:
+            return {"ok": True, "marcadas": 0, "ids": []}
+    cond.append(filtro_conversas.condicao_fila("nao_lidas"))
+    ids = [int(i) for i in (await db.execute(select(TaConversation.id).where(*cond))).scalars().all()]
+    if ids:
+        await db.execute(
+            sa_update(TaConversation)
+            .where(TaConversation.id.in_(ids))
+            .values(visto_equipe_em=datetime.utcnow())
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+    return {"ok": True, "marcadas": len(ids), "ids": ids}
 
 
 @router.post("/{conversation_id}/nao-lida", response_model=dict)
