@@ -631,14 +631,59 @@ _CANAIS_COBRADOS_POR_MENSAGEM = {"whatsapp_cloud"}
 _LIMITE_TEXTO_CLOUD = 4000
 
 
-def _baloes_do_canal(text: str, connector_kind: str) -> list[str]:
-    """Balões que o canal vai receber. Nos canais cobrados por mensagem, um só —
-    e só passa disso se o texto estourar o limite da API, cortando por parágrafo."""
+# 02/12/2026 (CCDA, Augusto: «textos muito grandes para WhatsApp»): o agente pode pedir a resposta do oficial
+# dividida por PARÁGRAFO, até N balões — `ta_runtime_param` agent/<id>/`baloes_whatsapp_oficial` = N (2 a 4).
+# Cada balão a mais é uma mensagem cobrada: o dono aprovou para o CCDA sabendo disso. Sem o parâmetro, um balão.
+PARAM_BALOES = "baloes_whatsapp_oficial"
+_BALOES_MAX = 4
+_PARAGRAFO = "\n\n"
+
+
+async def _max_baloes_do_agente(db, agent_id: int | None) -> int:
+    """Quantos balões o agente aceita no canal cobrado. Sem parâmetro ou ilegível = 1 (nunca levanta)."""
+    if not agent_id:
+        return 1
+    try:
+        from sqlalchemy import text as _sa_text
+
+        valor = (
+            await db.execute(
+                _sa_text(
+                    "SELECT value FROM ta_runtime_param WHERE escopo = 'agent' AND escopo_id = :a AND key = :k "
+                    "ORDER BY id DESC LIMIT 1"
+                ),
+                {"a": agent_id, "k": PARAM_BALOES},
+            )
+        ).scalar()
+        return max(1, min(_BALOES_MAX, int(str(valor or "1").strip().strip('"'))))
+    except Exception:  # noqa: BLE001
+        logger.warning("baloes: não li o parâmetro do agente %s", agent_id, exc_info=True)
+        return 1
+
+
+def _por_paragrafo(text: str, max_baloes: int) -> list[str]:
+    """Um balão por parágrafo, no máximo `max_baloes`; o que sobra vai junto no ÚLTIMO (nada se perde)."""
+    pars = [p.strip() for p in text.split(_PARAGRAFO) if p.strip()]
+    if len(pars) <= max_baloes:
+        return pars
+    return [*pars[: max_baloes - 1], _PARAGRAFO.join(pars[max_baloes - 1 :])]
+
+
+def _baloes_do_canal(text: str, connector_kind: str, max_baloes: int = 1) -> list[str]:
+    """Balões que o canal vai receber. Nos canais cobrados por mensagem, um só (ou um por parágrafo, até
+    `max_baloes`, quando o agente pede) — e só passa disso se um balão estourar o limite da API."""
     if connector_kind not in _CANAIS_COBRADOS_POR_MENSAGEM:
         return _split_into_bubbles(text)
     text = (text or "").strip()
     if not text:
         return []
+    if max_baloes > 1:
+        return [parte for bloco in _por_paragrafo(text, max_baloes) for parte in _no_limite_da_api(bloco)]
+    return _no_limite_da_api(text)
+
+
+def _no_limite_da_api(text: str) -> list[str]:
+    """O texto em pedaços que cabem na API (4.000), cortando por parágrafo; um só quando cabe."""
     if len(text) <= _LIMITE_TEXTO_CLOUD:
         return [text]
     partes: list[str] = []
@@ -2088,6 +2133,17 @@ async def handle_inbound_message(
             reply.tokens_in = (reply.tokens_in or 0) + (_extra.tokens_in or 0)
             reply.tokens_out = (reply.tokens_out or 0) + (_extra.tokens_out or 0)
 
+    # 02/12/2026 (CCDA): correções por regra do agente, antes de registrar e de enviar — ex.: o link do Ensino Médio
+    # não tem valor, e o modelo disse que tinha. Sem o parâmetro `correcoes_resposta`, nada muda. O que mexeu entra
+    # nos freios do turno (observabilidade): `correcao:<id da regra>`.
+    from services import correcoes_resposta
+
+    _regras_correcao = await correcoes_resposta.regras_do_agente(db, agent.id)
+    if _regras_correcao:
+        _texto_resposta, _corrigidas = correcoes_resposta.aplicar(_texto_resposta, _regras_correcao)
+        if _corrigidas:
+            reply.brakes_fired = [*(reply.brakes_fired or []), *(f"correcao:{c}" for c in _corrigidas)]
+
     # Calcula custo real via TaLlmProvider lookup
     from services import cost_calculator
 
@@ -2132,7 +2188,13 @@ async def handle_inbound_message(
         _clean = _sem_travessao(_sanitize_reply(_texto_resposta))
         if connector_kind in ("whatsapp", "whatsapp_cloud"):
             _clean = _format_for_whatsapp(_clean)
-        _bubbles = _baloes_do_canal(_clean, connector_kind)
+        _bubbles = _baloes_do_canal(
+            _clean,
+            connector_kind,
+            max_baloes=(await _max_baloes_do_agente(db, agent.id))
+            if connector_kind in _CANAIS_COBRADOS_POR_MENSAGEM
+            else 1,
+        )
         # Sem delay aditivo aqui: o timing humano (pausa de leitura + '…digitando'
         # enquanto o LLM gera) é feito no handler do webhook, antes desta etapa.
         # Exceção (13/11/2026, CCDA): agente com «digitando» mínimo configurado completa o
