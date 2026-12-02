@@ -279,6 +279,8 @@ interface Resumo {
   agentes: { id: number; nome: string | null; total: number; nao_lidas: number }[];
   etiquetas: { nome: string; total: number; nao_lidas: number }[];
   times: { id: number; total: number; nao_lidas: number }[];
+  /** Relógio do servidor (UTC) quando o resumo foi calculado — o corte do «marcar como lidas». */
+  agora?: string;
 }
 
 /** Sem repetir: o primeiro vale (a página recarregada é mais nova que a antiga). */
@@ -901,16 +903,30 @@ export default function ConversasPage() {
   const [selecionando, setSelecionando] = useState(false);
   const [escolhidas, setEscolhidas] = useState<Set<number>>(() => new Set());
   const [marcandoLidas, setMarcandoLidas] = useState(false);
+  // Até quando a tela mostrou (relógio do SERVIDOR, do /resumo da última carga que deu certo): o que o contato
+  // mandar depois disso continua não lido, mesmo com o «confirm» aberto (revisão 02/12/2026).
+  const vistasAteRef = useRef<string | null>(null);
   useEffect(() => {
     if (!selecionando) return;
     const sair = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      // Esc de um menu, de um seletor ou de um campo é dele: só sai da seleção com o foco na lista (ou em nada)
+      const foco = document.activeElement;
+      if (foco && foco !== document.body && !foco.closest("[data-selecao]")) return;
       setSelecionando(false);
       setEscolhidas(new Set());
     };
     window.addEventListener("keydown", sair);
     return () => window.removeEventListener("keydown", sair);
   }, [selecionando]);
+  useEffect(() => {
+    if (!menuLista) return;
+    const fechar = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuLista(false);
+    };
+    document.addEventListener("keydown", fechar);
+    return () => document.removeEventListener("keydown", fechar);
+  }, [menuLista]);
   const [search, setSearch] = useState("");
   // 09/11/2026 (M7): tela estreita. No notebook com o Windows em 125–150% (gente que precisa de
   // letra maior), o Atendimento dentro do CRM tem ~1.000 px: menu 208 + lista 340 + contato 384
@@ -1072,12 +1088,18 @@ export default function ConversasPage() {
     }
     // Os números da lateral vêm à parte: se falharem, a lista sai assim mesmo.
     const base = paramsDeBase(sc) || {};
-    api.get<Resumo>("/conversations/resumo", { params: base })
-      .then(({ data }) => { if (pedido === pedidoRef.current) setResumo(data); })
-      .catch(() => {});
+    const doResumo = api.get<Resumo>("/conversations/resumo", { params: base })
+      .then(({ data }) => {
+        if (pedido === pedidoRef.current) setResumo(data);
+        return data.agora || null;
+      })
+      .catch(() => null);
     try {
       const { data } = await api.get<Conversation[]>("/conversations", { params });
       if (pedido !== pedidoRef.current) return;
+      // o corte do «marcar como lidas» só anda quando a lista desta carga chegou; sem resumo, fica o anterior
+      // (mais antigo = mais seguro: o que veio depois continua não lido)
+      doResumo.then((a) => { if (a && pedido === pedidoRef.current) vistasAteRef.current = a; });
       const eramFixadas = fixadasRef.current;
       fixadasRef.current = new Set(data.filter((c) => c.fixada).map((c) => c.id));
       if (!silent) {
@@ -1381,29 +1403,31 @@ export default function ConversasPage() {
   /** `ids` = as escolhidas (em lotes de 500, o teto do servidor); null = todas as não lidas do `filtro`. */
   async function enviarLidas(ids: number[] | null, filtro: Record<string, string | number>): Promise<boolean> {
     setMarcandoLidas(true);
+    const feitas = new Set<number>();
     try {
       const lotes: (number[] | null)[] = ids
         ? Array.from({ length: Math.ceil(ids.length / 500) }, (_, i) => ids.slice(i * 500, i * 500 + 500))
         : [null];
-      const feitas = new Set<number>();
+      const vistas_ate = vistasAteRef.current;
       for (const lote of lotes) {
         const { data } = await api.post<{ marcadas: number; ids: number[] }>(
           "/conversations/marcar-lidas",
-          lote ? { ids: lote } : {},
+          lote ? { ids: lote, vistas_ate } : { vistas_ate },
           { params: lote ? {} : filtro },
         );
         (data.ids || []).forEach((i) => feitas.add(i));
       }
       const n = feitas.size;
-      if (n) mudarConvs((prev) => prev.map((x) => (feitas.has(x.id) && x.nao_lidas ? { ...x, nao_lidas: 0 } : x)));
       if (n) toast.success(n === 1 ? "1 conversa marcada como lida" : `${n} conversas marcadas como lidas`);
       else toast(ids ? "Nenhuma das escolhidas estava não lida." : "Nenhuma conversa não lida nesta lista.");
-      load(scope, true);
       return true;
     } catch (e) {
-      toast.error(erroDaApi(e) || "Não consegui marcar como lidas. Tente de novo.");
+      // um lote pode ter gravado antes do erro: o que voltou marcado aparece marcado
+      toast.error(erroDaApi(e) || (feitas.size ? `Marquei ${feitas.size}, mas parei no meio. Tente de novo.` : "Não consegui marcar como lidas. Tente de novo."));
       return false;
     } finally {
+      if (feitas.size) mudarConvs((prev) => prev.map((x) => (feitas.has(x.id) && x.nao_lidas ? { ...x, nao_lidas: 0 } : x)));
+      load(scope, true);
       setMarcandoLidas(false);
     }
   }
@@ -1411,20 +1435,29 @@ export default function ConversasPage() {
   async function marcarTodasLidas() {
     setMenuLista(false);
     if (marcandoLidas) return;
-    // Com pesquisa, vale exatamente o que a tela mostra. Sem pesquisa, o filtro inteiro — inclusive as páginas
-    // que ainda não desceram, como o número de «Não lidas» lá em cima.
-    const daPesquisa = termoDaBusca ? filteredConvs.filter((c) => (c.nao_lidas || 0) > 0).map((c) => c.id) : null;
-    if (daPesquisa && !daPesquisa.length) {
-      toast("Nenhuma conversa não lida nesta pesquisa.");
+    // Com pesquisa — ou etiqueta que a tela filtra sozinha, sem lista de etiquetas da conta —, vale exatamente o
+    // que a tela mostra. Senão, o filtro inteiro no servidor, inclusive as páginas que ainda não desceram.
+    const params = paramsDaLista(scope, viewRef.current);
+    if (!params) {
+      toast.error("A data de início é depois da data final. Acerte o período e tente de novo.");
       return;
     }
-    const params = paramsDaLista(scope, viewRef.current);
-    if (!params) return;
+    const soNaTela = soOQueATelaMostra();
+    const daTela = soNaTela ? filteredConvs.filter((c) => (c.nao_lidas || 0) > 0).map((c) => c.id) : null;
+    if (daTela && !daTela.length) {
+      toast("Nenhuma conversa não lida aqui.");
+      return;
+    }
     const filtro = { ...params };
     delete filtro.limit;
-    const onde = daPesquisa ? "desta pesquisa" : "desta lista";
+    const onde = termoDaBusca ? "desta pesquisa" : "desta lista";
     if (!confirm(`Marcar como lidas todas as conversas não lidas ${onde}? Vale para a equipe toda: a bolinha some para todos.`)) return;
-    await enviarLidas(daPesquisa, filtro);
+    await enviarLidas(daTela, filtro);
+  }
+
+  /** A tela filtra algo que o servidor não sabe: a pesquisa, ou a etiqueta quando a conta não tem lista delas. */
+  function soOQueATelaMostra() {
+    return !!termoDaBusca || (navRef.current.type === "tag" && !etiquetaRef.current);
   }
 
   async function marcarEscolhidasLidas() {
@@ -2166,7 +2199,7 @@ export default function ConversasPage() {
         <div className={`shrink-0 px-4 pt-3.5 pb-2.5 border-b ${FC.hair}`}>
           {selecionando ? (
             // seleção, como no WhatsApp: a barra toma o lugar do título até marcar ou cancelar (Esc também sai)
-            <div className="flex items-center justify-between gap-2">
+            <div data-selecao className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1 min-w-0">
                 <button onClick={sairDaSelecao} className={`${iconBtn} -ml-1.5`} title="Cancelar a seleção (Esc)" aria-label="Cancelar a seleção">
                   <X className="w-4 h-4" />
@@ -2263,7 +2296,6 @@ export default function ConversasPage() {
                   className={iconBtn}
                   title="Mais opções da lista"
                   aria-label="Mais opções da lista"
-                  aria-haspopup="menu"
                   aria-expanded={menuLista}
                 >
                   <EllipsisVertical className="w-4 h-4" />
@@ -2271,9 +2303,9 @@ export default function ConversasPage() {
                 {menuLista && (
                   <>
                     <div className="fixed inset-0 z-10" onClick={() => setMenuLista(false)} />
-                    <div role="menu" className={`absolute right-0 mt-1 z-20 w-64 bg-white dark:bg-[#16191f] border ${FC.hair} rounded-xl shadow-lg py-1 overflow-hidden`}>
+                    <div className={`absolute right-0 mt-1 z-20 w-64 bg-white dark:bg-[#16191f] border ${FC.hair} rounded-xl shadow-lg py-1 overflow-hidden`}>
                       <button
-                        role="menuitem"
+                        autoFocus
                         onClick={marcarTodasLidas}
                         disabled={marcandoLidas || leitura === "lidas"}
                         className="w-full text-left px-3 py-2 flex items-start gap-2.5 text-[13px] text-[#262626] dark:text-[#e6e8eb] hover:bg-black/[0.04] dark:hover:bg-white/[0.04] disabled:opacity-50 disabled:pointer-events-none"
@@ -2286,12 +2318,13 @@ export default function ConversasPage() {
                               ? "Esta lista só tem conversas lidas"
                               : termoDaBusca
                                 ? "As não lidas desta pesquisa, para a equipe toda"
-                                : "As não lidas desta lista, para a equipe toda"}
+                                : soOQueATelaMostra()
+                                  ? "As não lidas que aparecem aqui, para a equipe toda"
+                                  : "As não lidas desta lista, para a equipe toda"}
                           </span>
                         </span>
                       </button>
                       <button
-                        role="menuitem"
                         onClick={() => {
                           setMenuLista(false);
                           setMenuConversa(null);
@@ -2471,7 +2504,7 @@ export default function ConversasPage() {
           )}
 
           {!loading && filteredConvs.length > 0 && (
-            <div className={`divide-y ${FC.hair}`}>
+            <div data-selecao className={`divide-y ${FC.hair}`}>
               {filteredConvs.map((c) => {
                 const name = nomeDaConversa(c);
                 const selected = c.id === openId;

@@ -10,17 +10,18 @@ import mimetypes
 import os
 import re
 import unicodedata
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import case, func, or_, select, text
+from sqlalchemy import case, exists, func, or_, select, text
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from core.auth import CurrentUser, get_current_user
 from core.db import get_db
@@ -254,9 +255,12 @@ async def resumo_da_lista(
     Declarada ANTES de `/{conversation_id}`: senão «resumo» cairia na rota do id e daria 422."""
     if not user.tenant_id:
         raise HTTPException(403, "Sem tenant")
+    # 02/12/2026 — o relógio do SERVIDOR quando a tela carregou: o «marcar como lidas» só marca o que chegou até
+    # aqui. Tomado ANTES das consultas: o que chegar durante elas fica não lido (erra para o lado seguro).
+    agora = datetime.utcnow().isoformat()
     agent_ids = await _tenant_agent_ids(db, user.tenant_id)
     if not agent_ids:
-        return filtro_conversas.agrupar_resumo([], {}, {})
+        return {**filtro_conversas.agrupar_resumo([], {}, {}), "agora": agora}
     cond = await _condicoes_da_lista(db, user, agent_ids, scope=scope, de=de, ate=ate, responsavel=responsavel)
     m = (
         select(
@@ -288,7 +292,7 @@ async def resumo_da_lista(
     ).all()
     canal_por_conector, _ = await _rotulos_dos_numeros(db, agent_ids)
     nomes = (await db.execute(select(TaAgent.id, TaAgent.nome).where(TaAgent.id.in_(agent_ids)))).all()
-    return filtro_conversas.agrupar_resumo(linhas, canal_por_conector, dict(tuple(n) for n in nomes))
+    return {**filtro_conversas.agrupar_resumo(linhas, canal_por_conector, dict(tuple(n) for n in nomes)), "agora": agora}
 
 
 async def _condicoes_do_filtro(
@@ -606,6 +610,9 @@ async def marcar_visto(
 class MarcarLidasIn(BaseModel):
     # as escolhidas na lista (modo «Selecionar conversas»); sem `ids`, TODAS as não lidas do filtro da tela
     ids: list[int] | None = Field(default=None, max_length=500)
+    # o `agora` do /resumo da última carga da tela (relógio do servidor, UTC). O que o contato mandou DEPOIS disso
+    # ninguém viu e continua não lido (revisão 02/12/2026). Sem ele, vale o instante do pedido.
+    vistas_ate: datetime | None = None
 
 
 @router.post("/marcar-lidas", response_model=dict)
@@ -654,17 +661,44 @@ async def marcar_lidas(
         )  # fmt: skip
         if cond is None:
             return {"ok": True, "marcadas": 0, "ids": []}
+        # a lista ainda filtra a etiqueta EXATA em Python depois do SQL (que compara em minúsculas): a mesma régua
+        # aqui, senão «VIP» ou « » marcariam o que a lista não mostra (revisão 02/12/2026)
+        if tag:
+            cond.append(
+                text("ta_conversation.tags @> CAST(:tag_exata AS jsonb)").bindparams(tag_exata=json.dumps([tag]))
+            )
+    agora = datetime.utcnow()
+    corte = body.vistas_ate
+    if corte is not None and corte.tzinfo is not None:
+        corte = corte.astimezone(UTC).replace(tzinfo=None)
+    corte = min(corte or agora, agora)
     cond.append(filtro_conversas.condicao_fila("nao_lidas"))
-    ids = [int(i) for i in (await db.execute(select(TaConversation.id).where(*cond))).scalars().all()]
-    if ids:
+    # o visto só ANDA: quem já foi vista depois do corte (alguém abriu agora há pouco) fica como está
+    cond.append(or_(TaConversation.visto_equipe_em.is_(None), TaConversation.visto_equipe_em < corte))
+    m = aliased(TaMessageLog)
+    depois = exists().where(m.conversation_id == TaConversation.id, m.role == "user", m.created_at > corte)
+    linhas = (await db.execute(select(TaConversation.id, depois.label("depois")).where(*cond))).all()
+    todas = [int(i) for i, _ in linhas]
+    # lidas de VERDADE: nada do contato depois do corte. As outras andam até o corte (o que a tela mostrou vira
+    # lido) e seguem não lidas pelo que chegou depois — não entram na conta nem somem da tela.
+    lidas = [int(i) for i, d in linhas if not d]
+    for k in range(0, len(todas), _LOTE_DO_UPDATE):
         await db.execute(
             sa_update(TaConversation)
-            .where(TaConversation.id.in_(ids))
-            .values(visto_equipe_em=datetime.utcnow())
+            .where(
+                TaConversation.id.in_(todas[k : k + _LOTE_DO_UPDATE]),
+                or_(TaConversation.visto_equipe_em.is_(None), TaConversation.visto_equipe_em < corte),
+            )
+            .values(visto_equipe_em=corte)
             .execution_options(synchronize_session=False)
         )
+    if todas:
         await db.commit()
-    return {"ok": True, "marcadas": len(ids), "ids": ids}
+    return {"ok": True, "marcadas": len(lidas), "ids": lidas}
+
+
+# `id IN (…)` em pedaços: o asyncpg recusa mais de 32.767 parâmetros num comando (revisão 02/12/2026)
+_LOTE_DO_UPDATE = 5000
 
 
 @router.post("/{conversation_id}/nao-lida", response_model=dict)

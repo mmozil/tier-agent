@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import re
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -266,8 +267,8 @@ _PADRAO_LOTE = dict(
 )  # fmt: skip
 
 
-def _lote(s, ids=None, quem=DONO, **k):
-    body = conversations.MarcarLidasIn(ids=ids)
+def _lote(s, ids=None, quem=DONO, vistas_ate=None, **k):
+    body = conversations.MarcarLidasIn(ids=ids, vistas_ate=vistas_ate)
     return _rodar(conversations.marcar_lidas(body, **{**_PADRAO_LOTE, **k}, user=SimpleNamespace(**quem), db=_Db(s)))
 
 
@@ -302,3 +303,79 @@ def test_marcar_escolhidas_so_toca_as_escolhidas_nao_lidas_e_da_conta(s, monkeyp
     assert s.get(TaConversation, 9).visto_equipe_em is None
     # lista vazia: nada a fazer, sem erro
     assert _lote(s, ids=[])["marcadas"] == 0
+
+
+def _conv_nao_lida(s, i, minutos_da_fala, **k):
+    s.add(_conv(i, minutos_da_fala, **k))
+    s.add(_msg(i, "user", minutos_da_fala))
+    s.commit()
+
+
+def test_o_que_chega_depois_da_tela_continua_nao_lido(s):
+    """Revisão 02/12/2026: o lote gravava `now()` e levava junto o que o contato mandou DEPOIS de a tela carregar
+    (inclusive durante o «confirm»). Agora a tela manda o relógio do servidor da última carga (`agora` do /resumo)."""
+    corte = T0 + timedelta(minutes=65)
+    _conv_nao_lida(s, 7, 50)  # não lida, tudo antes do corte → fica lida
+    s.add_all([_msg(2, "user", 70), _msg(1, "user", 70)])  # a 2 (não lida) e a 1 (lida) recebem fala DEPOIS
+    # a 8 foi aberta por alguém depois do corte e já tem fala nova: o visto não volta para trás
+    s.add(_conv(8, 95, visto=T0 + timedelta(minutes=90)))
+    s.add(_msg(8, "user", 95))
+    s.commit()
+    r = _lote(s, vistas_ate=corte)
+    assert r["ids"] == [7] and r["marcadas"] == 1
+    # o que chegou depois continua não lido — e a 2 andou até o corte (o que a tela mostrou virou lido)
+    assert sorted(_ids(s, fila="nao_lidas")) == [1, 2, 8]
+    assert s.get(TaConversation, 2).visto_equipe_em == corte
+    assert s.get(TaConversation, 8).visto_equipe_em == T0 + timedelta(minutes=90)
+    # o mesmo vale para as escolhidas
+    _conv_nao_lida(s, 11, 66)
+    r = _lote(s, ids=[11], vistas_ate=corte)
+    assert r["ids"] == [] and 11 in _ids(s, fila="nao_lidas")
+    # corte com fuso vira UTC: 08:10 em Brasília = 11:10 UTC = depois da fala das 11:06 → agora a 11 fica lida
+    corte_br = conversations.MarcarLidasIn(vistas_ate="2026-12-02T08:10:00-03:00").vistas_ate
+    assert _lote(s, ids=[11], vistas_ate=corte_br)["ids"] == [11]
+    assert s.get(TaConversation, 11).visto_equipe_em == T0 + timedelta(minutes=70)
+    # corte no futuro vale como «agora»
+    r = _lote(s, vistas_ate=datetime(2999, 1, 1))
+    assert sorted(r["ids"]) == [1, 2, 8] and _ids(s, fila="nao_lidas") == []
+    assert s.get(TaConversation, 2).visto_equipe_em < datetime(2999, 1, 1)
+
+
+def _jsonb_no_sqlite(monkeypatch):
+    real = conversations.text
+
+    def _texto(sql):  # `tags @> CAST(:x AS jsonb)` do Postgres → o equivalente SQLite, só no teste
+        m = re.search(r"ta_conversation\.tags @> CAST\(:(\w+) AS jsonb\)", sql)
+        if not m:
+            return real(sql)
+        return real(
+            "EXISTS (SELECT 1 FROM json_each(ta_conversation.tags) "
+            f"WHERE json_each.value = json_extract(:{m.group(1)}, '$[0]'))"
+        )
+
+    monkeypatch.setattr(conversations, "text", _texto)
+
+
+def test_etiqueta_do_lote_e_a_mesma_regua_da_lista(s, monkeypatch):
+    """Revisão 02/12/2026: a lista filtra a etiqueta no SQL em minúsculas e DEPOIS exata em Python; o lote só fazia
+    a primeira — «VIP» ou « » marcavam o que a lista não mostra."""
+    _jsonb_no_sqlite(monkeypatch)
+    _conv_nao_lida(s, 7, 50)
+    s.get(TaConversation, 2).tags = ["vip"]
+    s.commit()
+    for tag in ("VIP", " "):
+        assert _ids(s, tag=tag) == []
+        assert _lote(s, tag=tag)["marcadas"] == 0
+    assert _ids(s, tag="vip") == [2]
+    r = _lote(s, tag="vip")
+    assert r["ids"] == [2]
+    assert _ids(s, fila="nao_lidas") == [7]
+
+
+def test_lote_grande_vai_em_pedacos(s, monkeypatch):
+    # o asyncpg recusa mais de 32.767 parâmetros: o UPDATE vai em pedaços (aqui, de 1 em 1)
+    monkeypatch.setattr(conversations, "_LOTE_DO_UPDATE", 1)
+    for i in (7, 8, 9):
+        _conv_nao_lida(s, i, 50 + i)
+    r = _lote(s)
+    assert sorted(r["ids"]) == [2, 7, 8, 9] and _ids(s, fila="nao_lidas") == []
