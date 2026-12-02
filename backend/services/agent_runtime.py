@@ -482,8 +482,8 @@ def build_base_directives(agent, *, connector_kind: str, extra_block: str = "") 
             "- Mensagens curtas e escaneáveis; evite blocos longos de texto."
         )
     if connector_kind in _CANAIS_COBRADOS_POR_MENSAGEM:
-        # Cada mensagem entregue é cobrada (ver _baloes_do_canal). O envio já junta a
-        # resposta num balão; isto evita as idas e vindas que viram mensagens a mais.
+        # Cada mensagem entregue é cobrada (ver _baloes_do_canal). O envio junta a resposta num balão (ou um por
+        # parágrafo, até N, quando o agente pede); isto evita as idas e vindas que viram mensagens a mais.
         base += (
             "\n\n# Cada mensagem é cobrada neste canal\n"
             "- Responda numa mensagem só, completa. Nada de saudação separada, nada de mensagem só "
@@ -639,22 +639,28 @@ _BALOES_MAX = 4
 _PARAGRAFO = "\n\n"
 
 
-async def _max_baloes_do_agente(db, agent_id: int | None) -> int:
-    """Quantos balões o agente aceita no canal cobrado. Sem parâmetro ou ilegível = 1 (nunca levanta)."""
+async def _max_baloes_do_agente(agent_id: int | None) -> int:
+    """Quantos balões o agente aceita no canal cobrado. Sem parâmetro ou ilegível = 1 (nunca levanta).
+
+    🚨 Sessão PRÓPRIA (revisão de 02/12): lido com a sessão do turno, o SELECT abria uma transação que ficava aberta
+    durante o «digitando» e os envios à Meta — o mesmo defeito do commit 1fbba9a."""
     if not agent_id:
         return 1
     try:
         from sqlalchemy import text as _sa_text
 
-        valor = (
-            await db.execute(
-                _sa_text(
-                    "SELECT value FROM ta_runtime_param WHERE escopo = 'agent' AND escopo_id = :a AND key = :k "
-                    "ORDER BY id DESC LIMIT 1"
-                ),
-                {"a": agent_id, "k": PARAM_BALOES},
-            )
-        ).scalar()
+        from core.db import db_context
+
+        async with db_context() as s:
+            valor = (
+                await s.execute(
+                    _sa_text(
+                        "SELECT value FROM ta_runtime_param WHERE escopo = 'agent' AND escopo_id = :a AND key = :k "
+                        "ORDER BY id DESC LIMIT 1"
+                    ),
+                    {"a": agent_id, "k": PARAM_BALOES},
+                )
+            ).scalar()
         return max(1, min(_BALOES_MAX, int(str(valor or "1").strip().strip('"'))))
     except Exception:  # noqa: BLE001
         logger.warning("baloes: não li o parâmetro do agente %s", agent_id, exc_info=True)
@@ -2138,7 +2144,7 @@ async def handle_inbound_message(
     # nos freios do turno (observabilidade): `correcao:<id da regra>`.
     from services import correcoes_resposta
 
-    _regras_correcao = await correcoes_resposta.regras_do_agente(db, agent.id)
+    _regras_correcao = await correcoes_resposta.regras_do_agente(agent.id)
     if _regras_correcao:
         _texto_resposta, _corrigidas = correcoes_resposta.aplicar(_texto_resposta, _regras_correcao)
         if _corrigidas:
@@ -2191,7 +2197,7 @@ async def handle_inbound_message(
         _bubbles = _baloes_do_canal(
             _clean,
             connector_kind,
-            max_baloes=(await _max_baloes_do_agente(db, agent.id))
+            max_baloes=(await _max_baloes_do_agente(agent.id))
             if connector_kind in _CANAIS_COBRADOS_POR_MENSAGEM
             else 1,
         )
@@ -2369,7 +2375,7 @@ async def handle_inbound_message(
                         agent_id=agent.id,
                         external_chat_id=external_chat_id,
                         user_text=text_content,
-                        assistant_text=reply.text,
+                        assistant_text=_texto_resposta,  # o que a família recebeu (corrigido), não o cru
                         contact_name=sender_name,
                     )
                 # Q2.6 Style adapter — primeiras 3 mensagens classifica tom + salva como preference
@@ -2401,7 +2407,7 @@ async def handle_inbound_message(
             agent_id=agent.id,
             conversation_id=conv.id,
             input={"text": text_content[:500], "attachments": len(attachments or [])},
-            output={"text": (reply.text or "")[:500]},
+            output={"text": (_texto_resposta or "")[:500]},
             metadata={
                 "channel": connector_kind,
                 "external_chat_id": external_chat_id,

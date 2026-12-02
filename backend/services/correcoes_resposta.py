@@ -8,14 +8,23 @@ isto aqui é garantia, igual ao `fecho_de_ajuda`.
 Cada regra (lista JSON em `ta_runtime_param` escopo='agent', key='correcoes_resposta'):
 
     {"id": "em_sem_valor_no_link",
-     "quando_contem": ["valor-1_2_3_serie"],            # vale se a resposta tem UM destes (sem caixa)
-     "exceto_se_contem": ["valor-8_ano", …],            # …e NENHUM destes (resposta com duas séries: não mexe,
+     "quando_contem": ["valor-1_2_3_serie"],            # vale se a resposta tem UM destes
+     "exceto_se_contem": ["valor-8_ano", "8º ano", …],  # …e NENHUM destes (outra série na resposta: não mexe,
                                                          #  porque não dá para saber de qual série é cada frase)
-     "tirar_frases_com": ["encontrará o valor", …],     # tira a FRASE inteira que tem um destes
-     "acrescentar_se_faltar": {"marca": "não ficam abaixo de", "texto": "Os valores…"}}  # texto do próprio cliente
+     "tirar_frases_com": ["encontrará o valor", …],     # tira a FRASE que tem um destes (o link dela FICA)
+     "acrescentar_se_faltar": {"marca": ["abaixo de R$"], "texto": "Os valores…"}}  # texto do próprio cliente
+
+Comparação sem caixa, sem acento, sem `*`/`_` do negrito e com qualquer espaço igual (a persona do CCDA tem NBSP).
+
+Revisão independente de 02/12 (achados corrigidos aqui):
+- a frase tirada levava o LINK junto («Segue o link onde você confere o valor: https://…») — agora as URLs dela
+  ficam numa linha própria;
+- o texto era acrescentado mesmo sem a IA ter errado (e virava duas perguntas de visita seguidas) — agora só entra
+  quando uma frase errada saiu, e sem a pergunta final se a resposta já termina em pergunta;
+- emoji ou numeração que sobravam sozinhos depois do corte viravam balão cobrado — saem junto.
 
 Sem o parâmetro = nada muda. Lido a cada resposta; regra malformada é ignorada; nunca levanta. A resposta corrigida é
-a que vai para o registro E para o canal (o painel mostra o que a família recebeu, e os callbacks leem esse texto).
+a que vai para o registro, para o canal, para a memória e para o trace.
 """
 
 from __future__ import annotations
@@ -23,15 +32,24 @@ from __future__ import annotations
 import json
 import logging
 import re
-
-from sqlalchemy import text as sa_text
+import unicodedata
 
 logger = logging.getLogger(__name__)
 
 PARAM_KEY = "correcoes_resposta"
 
-# fronteira de frase DENTRO do parágrafo: pontuação final seguida de espaço (URL «ccda.com.br/x» não quebra)
-_FRASE = re.compile(r"(?<=[.!?…])[ \t]+")
+# fronteira de frase DENTRO da linha: pontuação final seguida de espaço (URL «ccda.com.br/x» não quebra)
+_FRASE = re.compile(r"(?<=[.!?…])[ \t ]+")
+_URL = re.compile(r"https?://\S+|(?:www\.)\S+")
+_LETRA = re.compile(r"[A-Za-zÀ-ÿ0-9]")
+_SO_MARCADOR = re.compile(r"^\s*(?:[-•*]|\d+[.)])?\s*$")
+
+
+def _norm(texto: str | None) -> str:
+    """Sem caixa, sem acento, sem o `*`/`_` do negrito e com qualquer espaço como um espaço só."""
+    s = unicodedata.normalize("NFKD", texto or "").encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[*_~]", "", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
 
 
 def _lista(v) -> list[str]:
@@ -40,30 +58,47 @@ def _lista(v) -> list[str]:
     return [str(x).strip() for x in (v or []) if str(x).strip()]
 
 
-def _min(texto: str) -> str:
-    """Sem caixa e com QUALQUER espaço (inclusive o não-separável que a persona do CCDA tem) como um espaço só."""
-    return re.sub(r"\s+", " ", texto or "").lower()
-
-
-def _tem(texto_min: str, termos: list[str]) -> bool:
-    return any(_min(t) in texto_min for t in termos)
+def _tem(texto_norm: str, termos: list[str]) -> bool:
+    return any(_norm(t) and _norm(t) in texto_norm for t in termos)
 
 
 def _tirar_frases(texto: str, termos: list[str]) -> tuple[str, int]:
-    """Tira as frases que têm um dos termos, mantendo os parágrafos. Devolve (texto, quantas saíram)."""
+    """Tira as frases que têm um dos termos, mantendo parágrafos e os LINKS delas. Devolve (texto, quantas saíram)."""
     tirou = 0
     paragrafos = []
     for par in re.split(r"\n\s*\n", texto):
         linhas = []
         for linha in par.split("\n"):
             frases = [f for f in _FRASE.split(linha) if f.strip()]
-            ficam = [f for f in frases if not _tem(_min(f), termos)]
-            tirou += len(frases) - len(ficam)
+            ficam: list[str] = []
+            mexeu = False
+            for f in frases:
+                if _tem(_norm(f), termos):
+                    tirou += 1
+                    mexeu = True
+                    ficam.extend(_URL.findall(f))  # o link da frase errada continua indo
+                else:
+                    ficam.append(f.strip())
+            if mexeu:
+                # o que sobra sem letra (emoji, «1.», «•») não vira balão sozinho
+                ficam = [f for f in ficam if _LETRA.search(f)]
+                if not ficam or _SO_MARCADOR.match(" ".join(ficam)):
+                    continue
             if ficam:
-                linhas.append(" ".join(f.strip() for f in ficam))
+                linhas.append(" ".join(ficam))
+            elif not mexeu and linha.strip():
+                linhas.append(linha)
         if linhas:
             paragrafos.append("\n".join(linhas))
     return "\n\n".join(paragrafos), tirou
+
+
+def _sem_pergunta_final(texto: str) -> str:
+    """O texto sem a(s) frase(s) de pergunta do fim — para não ficar com duas perguntas seguidas."""
+    frases = [f for f in _FRASE.split(texto.strip()) if f.strip()]
+    while len(frases) > 1 and frases[-1].rstrip().rstrip("😉🙂😊🥰").rstrip().endswith("?"):
+        frases.pop()
+    return " ".join(frases)
 
 
 def aplicar(texto: str | None, regras: list[dict] | None) -> tuple[str | None, list[str]]:
@@ -77,44 +112,55 @@ def aplicar(texto: str | None, regras: list[dict] | None) -> tuple[str | None, l
         quando = _lista(regra.get("quando_contem"))
         if not quando:
             continue
-        minus = _min(texto)
-        if not _tem(minus, quando) or _tem(minus, _lista(regra.get("exceto_se_contem"))):
+        n = _norm(texto)
+        if not _tem(n, quando) or _tem(n, _lista(regra.get("exceto_se_contem"))):
             continue
-        novo = texto
         tirar = _lista(regra.get("tirar_frases_com"))
-        tirou = 0
-        if tirar:
-            novo, tirou = _tirar_frases(novo, tirar)
-        acrescentou = False
+        if not tirar:
+            continue
+        novo, tirou = _tirar_frases(texto, tirar)
+        if not tirou:  # a IA não errou: nada a corrigir, nada a acrescentar
+            continue
         extra = regra.get("acrescentar_se_faltar")
         if isinstance(extra, dict):
-            marca = _min(str(extra.get("marca") or "")).strip()
+            marcas = _lista(extra.get("marca"))
             frase = str(extra.get("texto") or "").strip()
-            if marca and frase and marca not in _min(novo):
-                novo = f"{novo.rstrip()}\n\n{frase}" if novo.strip() else frase
-                acrescentou = True
+            if marcas and frase and not _tem(_norm(novo), marcas):
+                pars = [p for p in re.split(r"\n\s*\n", novo.strip()) if p.strip()]
+                if pars and pars[-1].rstrip().rstrip("😉🙂😊🥰").rstrip().endswith("?"):
+                    # a resposta já termina perguntando: o texto entra ANTES dessa pergunta e sem a dele
+                    pars.insert(len(pars) - 1, _sem_pergunta_final(frase))
+                else:
+                    pars.append(frase)
+                novo = "\n\n".join(pars)
         if not novo.strip():  # nunca manda vazio
             continue
-        if tirou or acrescentou:
-            texto = novo
-            aplicadas.append(str(regra.get("id") or "sem_id"))
+        texto = novo
+        aplicadas.append(str(regra.get("id") or "sem_id"))
     return texto, aplicadas
 
 
-async def regras_do_agente(db, agent_id: int | None) -> list[dict]:
-    """As regras do agente. Sem parâmetro, ou ilegível = nenhuma (a resposta nunca deixa de sair por isto)."""
+async def regras_do_agente(agent_id: int | None) -> list[dict]:
+    """As regras do agente, lidas em sessão PRÓPRIA (um erro aqui não aborta a transação do turno).
+
+    Sem parâmetro, ou ilegível = nenhuma (a resposta nunca deixa de sair por isto)."""
     if not agent_id:
         return []
     try:
-        valor = (
-            await db.execute(
-                sa_text(
-                    "SELECT value FROM ta_runtime_param WHERE escopo = 'agent' AND escopo_id = :a AND key = :k "
-                    "ORDER BY id DESC LIMIT 1"
-                ),
-                {"a": agent_id, "k": PARAM_KEY},
-            )
-        ).scalar()
+        from sqlalchemy import text as sa_text
+
+        from core.db import db_context
+
+        async with db_context() as s:
+            valor = (
+                await s.execute(
+                    sa_text(
+                        "SELECT value FROM ta_runtime_param WHERE escopo = 'agent' AND escopo_id = :a AND key = :k "
+                        "ORDER BY id DESC LIMIT 1"
+                    ),
+                    {"a": agent_id, "k": PARAM_KEY},
+                )
+            ).scalar()
         if not valor:
             return []
         regras = json.loads(valor)

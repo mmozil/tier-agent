@@ -598,11 +598,22 @@ async def agent_playground(
             history=history,
             gerar=_gerar_sem_ferramentas,
         )
+    # 02/12/2026 — as correções por regra do agente (`correcoes_resposta`) também, na mesma posição da produção:
+    # sem elas o painel mostrava a frase errada que a família não recebe (revisão independente).
+    from services import correcoes_resposta
+
+    texto, _ = correcoes_resposta.aplicar(texto, await correcoes_resposta.regras_do_agente(agent.id))
     limpo = agent_runtime._sem_travessao(agent_runtime._sanitize_reply(texto))
     if kind in ("whatsapp", "whatsapp_cloud"):
         limpo = agent_runtime._format_for_whatsapp(limpo)
-    # Mesma regra de balões da produção — no canal cobrado por mensagem, um só.
-    bolhas = agent_runtime._baloes_do_canal(limpo, kind)
+    # Mesma regra de balões da produção — no canal cobrado por mensagem, um só (ou um por parágrafo, se o agente pede).
+    bolhas = agent_runtime._baloes_do_canal(
+        limpo,
+        kind,
+        max_baloes=(await agent_runtime._max_baloes_do_agente(agent.id))
+        if kind in agent_runtime._CANAIS_COBRADOS_POR_MENSAGEM
+        else 1,
+    )
 
     return {
         # `text` mantido pra compatibilidade; o painel novo lê `bubbles`.

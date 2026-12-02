@@ -1,29 +1,36 @@
 """02/12/2026 (CCDA, Augusto): balões por parágrafo no WhatsApp oficial e a trava do Ensino Médio sem valor no link.
 
-Os textos são os das conversas reais 2920 (Daniela, só Ensino Médio) e 2945 (ConsulAli, 8º ano + Ensino Médio).
+Os textos são os das conversas reais 2920 (Daniela, só Ensino Médio) e 2945 (ConsulAli, 8º ano + Ensino Médio), mais
+os cenários da revisão independente do mesmo dia (link na frase errada, pergunta dupla, plural, negrito, 8º ano).
 """
 
 from services import correcoes_resposta as C
 from services.agent_runtime import _baloes_do_canal
 
-OUTROS_LINKS = [
+OUTRAS_SERIES = [
     "valor-1_ano", "valor-2_ano", "valor-3_ano", "valor-4_ano", "valor-5_ano", "valor-6_ano", "valor-7_ano",
     "valor-8_ano", "valor-9_ano", "valor-jardim-l", "valor-jardim-ll", "valor-periodo_integral",
+    "fundamental", "jardim", "infantil", "4º ano", "5º ano", "6º ano", "7º ano", "8º ano", "9º ano",
 ]
 TEXTO_EM = (
     "Os valores para o Ensino Médio são informados presencialmente pela nossa equipe de atendimento. "
-    "Mas, para que você tenha uma ideia, as mensalidades para o Ensino Médio não ficam abaixo de R$2.000,00."
+    "Mas, para que você tenha uma ideia, as mensalidades para o Ensino Médio não ficam abaixo de R$2.000,00. "
+    "Quando seria um bom dia pra você vir nos visitar?"
 )
 REGRA_EM = {
     "id": "em_sem_valor_no_link",
     "quando_contem": ["valor-1_2_3_serie"],
-    "exceto_se_contem": OUTROS_LINKS,
-    "tirar_frases_com": ["encontrará o valor", "encontrar o valor", "verificar o valor", "valor da mensalidade"],
-    "acrescentar_se_faltar": {"marca": "não ficam abaixo de", "texto": TEXTO_EM},
+    "exceto_se_contem": OUTRAS_SERIES,
+    "tirar_frases_com": [
+        "encontrará o valor", "encontrar o valor", "verificar o valor", "conferir o valor", "ver o valor",
+        "valor da mensalidade", "encontrará os valores", "ver os valores", "valores das mensalidades",
+    ],
+    "acrescentar_se_faltar": {"marca": ["abaixo de R$", "abaixo de 2.000"], "texto": TEXTO_EM},
 }
+LINK_EM = "https://www.ccda.com.br/valor-1_2_3_serie/"
 
 DANIELA = (
-    "https://www.ccda.com.br/valor-1_2_3_serie/\n\n"
+    f"{LINK_EM}\n\n"
     "Nosso Ensino Médio é único na região: utilizamos o material ETAPA com o Novo Ensino Médio.\n\n"
     "No link que enviei, você encontrará o valor da mensalidade do curso que deseja com o Plano de Bolsas que "
     "oferecemos, saiba que valerá a pena o investimento, garantimos a satisfação e qualidade.\n\n"
@@ -43,21 +50,58 @@ def test_daniela_tira_a_frase_do_valor_e_acrescenta_o_texto_do_medio():
     novo, aplicadas = C.aplicar(DANIELA, [REGRA_EM])
     assert aplicadas == ["em_sem_valor_no_link"]
     assert "encontrará o valor" not in novo
-    assert novo.rstrip().endswith("R$2.000,00.")
-    # o resto fica como estava, nos mesmos parágrafos
-    assert novo.startswith("https://www.ccda.com.br/valor-1_2_3_serie/\n\nNosso Ensino Médio é único")
+    assert novo.rstrip().endswith("vir nos visitar?")
+    assert novo.startswith(f"{LINK_EM}\n\nNosso Ensino Médio é único")
     assert "https://youtu.be/7zjVB2Z1Ah4" in novo
 
 
-def test_resposta_com_duas_series_nao_e_mexida():
-    # 8º ano + Médio: a frase do valor é do 8º — a trava não pode tirar
-    texto = CONSULALI.replace("valor-8_ano", "valor-8_ano") + "\nhttps://www.ccda.com.br/valor-1_2_3_serie/"
+def test_link_na_frase_errada_continua_indo():
+    texto = f"Segue o link onde você pode conferir o valor e os benefícios: {LINK_EM}"
+    novo, aplicadas = C.aplicar(texto, [REGRA_EM])
+    assert aplicadas and novo.startswith(LINK_EM) and "conferir o valor" not in novo
+
+
+def test_ia_que_nao_errou_nao_ganha_texto():
+    # repetir o link, ou confirmar visita com o link: nada a corrigir, nada a acrescentar
+    for t in (f"Claro! Segue o link de novo: {LINK_EM}", f"Sua visita está confirmada para quinta. Conheça: {LINK_EM}"):
+        assert C.aplicar(t, [REGRA_EM]) == (t, [])
+
+
+def test_sem_pergunta_dupla_quando_a_resposta_ja_pergunta():
+    texto = f"{LINK_EM}\n\nNo link você encontrará o valor.\n\nQuer agendar uma visita?"
+    novo, _ = C.aplicar(texto, [REGRA_EM])
+    assert novo.count("?") == 1 and novo.rstrip().endswith("Quer agendar uma visita?")
+    assert "não ficam abaixo de R$2.000,00." in novo
+
+
+def test_plural_e_negrito_tambem_sao_corrigidos():
+    for frase in ("No link você encontrará os valores das mensalidades.", "No link você encontrará o *valor*."):
+        novo, aplicadas = C.aplicar(f"{LINK_EM}\n\n{frase}", [REGRA_EM])
+        assert aplicadas and frase not in novo
+
+
+def test_frase_de_outra_serie_nao_e_apagada():
+    texto = f"O valor do 8º ano você consegue ver o valor no link que te mandei antes. Para o Médio, segue: {LINK_EM}"
     assert C.aplicar(texto, [REGRA_EM]) == (texto, [])
 
 
-def test_medio_certo_nao_muda_nada():
-    certo = "https://www.ccda.com.br/valor-1_2_3_serie/\n\n" + TEXTO_EM
-    assert C.aplicar(certo, [REGRA_EM]) == (certo, [])
+def test_resposta_com_duas_series_nao_e_mexida():
+    texto = CONSULALI + f"\n{LINK_EM}"
+    assert C.aplicar(texto, [REGRA_EM]) == (texto, [])
+
+
+def test_texto_do_medio_que_a_ia_ja_mandou_nao_duplica():
+    # singular, com espaço não-separável, e a marca curta
+    for t in (f"{LINK_EM}\n\nNo link você vê o valor. A mensalidade não fica abaixo de R$ 2.000,00.",):
+        novo, _ = C.aplicar(t, [REGRA_EM])
+        assert novo.count("2.000") == 1
+
+
+def test_emoji_ou_numero_solto_nao_vira_balao():
+    texto = f"{LINK_EM}\n\nNo link você encontrará o valor. 😊\n\n1. No link você encontrará o valor."
+    novo, _ = C.aplicar(texto, [REGRA_EM])
+    pars = [p for p in novo.split("\n\n") if p.strip()]
+    assert "😊" not in pars and "1." not in pars
 
 
 def test_sem_regra_ou_regra_ruim_nada_muda():
@@ -66,8 +110,8 @@ def test_sem_regra_ou_regra_ruim_nada_muda():
 
 
 def test_nunca_deixa_a_resposta_vazia():
-    so_frase = "No link você encontrará o valor da mensalidade. https://www.ccda.com.br/valor-1_2_3_serie/"
-    regra = {**REGRA_EM, "acrescentar_se_faltar": None, "tirar_frases_com": ["valor"]}
+    so_frase = "No link você encontrará o valor da mensalidade (valor-1_2_3_serie)."
+    regra = {**REGRA_EM, "acrescentar_se_faltar": None}
     assert C.aplicar(so_frase, [regra]) == (so_frase, [])
 
 
@@ -94,9 +138,3 @@ def test_balao_grande_ainda_respeita_o_limite_da_api():
     grande = "a" * 9000
     b = _baloes_do_canal(f"curto\n\n{grande}", "whatsapp_cloud", max_baloes=3)
     assert b[0] == "curto" and all(len(x) <= 4000 for x in b) and "".join(b[1:]) == grande
-
-
-def test_marca_com_espaco_nao_separavel_nao_duplica_o_texto():
-    # a persona do CCDA tem NBSP no meio da frase do Médio: a resposta que já trouxe o texto não pode ganhar outro
-    com_nbsp = "https://www.ccda.com.br/valor-1_2_3_serie/\n\nAs mensalidades não ficam\u00a0abaixo de R$2.000,00."
-    assert C.aplicar(com_nbsp, [REGRA_EM]) == (com_nbsp, [])
