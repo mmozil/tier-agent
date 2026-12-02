@@ -138,3 +138,26 @@ def test_balao_grande_ainda_respeita_o_limite_da_api():
     grande = "a" * 9000
     b = _baloes_do_canal(f"curto\n\n{grande}", "whatsapp_cloud", max_baloes=3)
     assert b[0] == "curto" and all(len(x) <= 4000 for x in b) and "".join(b[1:]) == grande
+
+
+VIDEO_EM = "Vc pode ver os detalhes e a qualidade do nosso ensino médio nesse vídeo:\nhttps://youtu.be/7zjVB2Z1Ah4"
+REGRA_VIDEO = {
+    "id": "em_video_junto",
+    "quando_contem": ["valor-1_2_3_serie", "abaixo de R$"],
+    "acrescentar_se_faltar": {"marca": ["7zjVB2Z1Ah4"], "texto": VIDEO_EM, "sempre": True},
+}
+
+
+def test_video_do_medio_vai_junto_com_o_valor_mesmo_sem_erro():
+    texto = f"{LINK_EM}\n\nAs mensalidades do Médio não ficam abaixo de R$2.000,00.\n\nQuer marcar uma visita?"
+    novo, aplicadas = C.aplicar(texto, [REGRA_EM, REGRA_VIDEO])
+    assert aplicadas == ["em_video_junto"]
+    assert novo.count("7zjVB2Z1Ah4") == 1 and novo.rstrip().endswith("Quer marcar uma visita?")
+    # já tem o vídeo: nada muda e nada é registrado
+    assert C.aplicar(novo, [REGRA_EM, REGRA_VIDEO]) == (novo, [])
+
+
+def test_sem_sempre_a_regra_que_so_acrescenta_nao_age():
+    regra = {**REGRA_VIDEO, "acrescentar_se_faltar": {**REGRA_VIDEO["acrescentar_se_faltar"], "sempre": False}}
+    texto = f"{LINK_EM}\n\nAs mensalidades não ficam abaixo de R$2.000,00."
+    assert C.aplicar(texto, [regra]) == (texto, [])

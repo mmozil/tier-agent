@@ -943,6 +943,9 @@ export default function ConversasPage() {
   }
   const [teach, setTeach] = useState<{ question: string; answer: string; messageId: number } | null>(null);
   const [teaching, setTeaching] = useState(false);
+  // 02/12/2026 (pedido do dono): «Ensinar» pede confirmação antes de gravar — vira conhecimento que a IA usa com as
+  // famílias. O 1º clique mostra o aviso; o 2º grava.
+  const [confirmandoTeach, setConfirmandoTeach] = useState(false);
 
   async function deleteConv(id: number) {
     if (!confirm("Excluir esta conversa e todo o histórico? Não dá pra desfazer.")) return;
@@ -1561,6 +1564,7 @@ export default function ConversasPage() {
         break;
       }
     }
+    setConfirmandoTeach(false);
     setTeach({ question, answer: m.content || "", messageId: m.id });
   }
 
@@ -1584,6 +1588,7 @@ export default function ConversasPage() {
       });
       toast.success("Aprendido — o agente passa a usar isso nas próximas respostas.");
       setTeach(null);
+      setConfirmandoTeach(false);
     } catch (err: any) {
       const detail = err?.response?.data?.detail;
       toast.error(typeof detail === "string" ? detail : "Falha ao ensinar");
@@ -2701,10 +2706,29 @@ export default function ConversasPage() {
                       />
                     </div>
                   </div>
+                  {confirmandoTeach && (
+                    <div role="alert" className="mx-4 mb-1 rounded-[10px] border border-[#F5A524]/40 bg-[#F5A524]/[0.08] px-3 py-2.5 text-[12px] leading-relaxed text-[#7A4D00] dark:text-[#F5C46B]">
+                      <b>Tem certeza?</b> Esta resposta vira conhecimento que o agente consulta nas próximas conversas com os
+                      clientes, sempre que a pergunta for parecida. Não muda a instrução (persona) do agente. Dá para
+                      remover depois em <b>Knowledge</b>.
+                    </div>
+                  )}
                   <div className={`flex items-center justify-end gap-2 px-4 py-3 border-t ${FC.hair} shrink-0`}>
-                    <Button variant="secondary" size="sm" onClick={() => setTeach(null)} disabled={teaching}>Cancelar</Button>
-                    <button onClick={saveTeach} disabled={teaching || !teach.answer.trim()} className={`${btnPrimary} disabled:opacity-40 disabled:pointer-events-none`}>
-                      <GraduationCap className="w-3.5 h-3.5" /> {teaching ? "Ensinando…" : "Ensinar agente"}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => (confirmandoTeach ? setConfirmandoTeach(false) : setTeach(null))}
+                      disabled={teaching}
+                    >
+                      {confirmandoTeach ? "Voltar" : "Cancelar"}
+                    </Button>
+                    <button
+                      onClick={() => (confirmandoTeach ? saveTeach() : setConfirmandoTeach(true))}
+                      disabled={teaching || !teach.answer.trim()}
+                      className={`${btnPrimary} disabled:opacity-40 disabled:pointer-events-none`}
+                    >
+                      <GraduationCap className="w-3.5 h-3.5" />{" "}
+                      {teaching ? "Ensinando…" : confirmandoTeach ? "Sim, ensinar" : "Ensinar agente"}
                     </button>
                   </div>
                 </div>

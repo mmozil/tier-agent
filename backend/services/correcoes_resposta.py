@@ -116,16 +116,19 @@ def aplicar(texto: str | None, regras: list[dict] | None) -> tuple[str | None, l
         if not _tem(n, quando) or _tem(n, _lista(regra.get("exceto_se_contem"))):
             continue
         tirar = _lista(regra.get("tirar_frases_com"))
-        if not tirar:
-            continue
-        novo, tirou = _tirar_frases(texto, tirar)
-        if not tirou:  # a IA não errou: nada a corrigir, nada a acrescentar
-            continue
+        novo, tirou = _tirar_frases(texto, tirar) if tirar else (texto, 0)
         extra = regra.get("acrescentar_se_faltar")
+        # `sempre: true` (02/12, Augusto: «o vídeo do Médio tem que ir junto com o valor do Médio»): acrescenta o que
+        # falta mesmo sem frase errada. Sem ele, só acrescenta quando corrigiu (a IA que não errou não ganha texto).
+        sempre = isinstance(extra, dict) and extra.get("sempre") is True
+        if not tirou and not sempre:
+            continue
+        acrescentou = False
         if isinstance(extra, dict):
             marcas = _lista(extra.get("marca"))
             frase = str(extra.get("texto") or "").strip()
             if marcas and frase and not _tem(_norm(novo), marcas):
+                acrescentou = True
                 pars = [p for p in re.split(r"\n\s*\n", novo.strip()) if p.strip()]
                 if pars and pars[-1].rstrip().rstrip("😉🙂😊🥰").rstrip().endswith("?"):
                     # a resposta já termina perguntando: o texto entra ANTES dessa pergunta e sem a dele
@@ -133,7 +136,7 @@ def aplicar(texto: str | None, regras: list[dict] | None) -> tuple[str | None, l
                 else:
                     pars.append(frase)
                 novo = "\n\n".join(pars)
-        if not novo.strip():  # nunca manda vazio
+        if not novo.strip() or not (tirou or acrescentou):  # nunca manda vazio; sem mudança, sem registro
             continue
         texto = novo
         aplicadas.append(str(regra.get("id") or "sem_id"))
