@@ -81,7 +81,7 @@ def condicao_responsavel(responsavel: int, agent_ids: list[int]):
 # Quem «responde» à família: a IA (`assistant`) e a equipe (`agent`, inclusive modelo e disparo).
 # Nota interna (`note`) não é resposta — a família não vê.
 PAPEIS_QUE_RESPONDEM = ("assistant", "agent")
-FILAS = ("nao_lidas", "aguardando", "nao_atendidas")
+FILAS = ("nao_lidas", "lidas", "aguardando", "nao_atendidas")
 
 
 def nao_encerrada():
@@ -90,13 +90,16 @@ def nao_encerrada():
 
 def condicao_fila(fila: str):
     """As filas da lateral, com a mesma régua dos campos `nao_lidas` e `aguardando_desde` da linha."""
-    if fila == "nao_lidas":
+    if fila in ("nao_lidas", "lidas"):
         m = aliased(TaMessageLog)
-        return exists().where(
+        nova = exists().where(
             m.conversation_id == TaConversation.id,
             m.role == "user",
             or_(TaConversation.visto_equipe_em.is_(None), m.created_at > TaConversation.visto_equipe_em),
         )
+        # 02/12/2026 — «Lidas», o par do WhatsApp: nada do contato depois que a equipe viu. Conversa sem mensagem
+        # do contato (só disparo) também é lida — não há o que ler. Soma com «Não lidas» dá o total.
+        return nova if fila == "nao_lidas" else ~nova
     if fila == "nao_atendidas":
         return and_(nao_encerrada(), TaConversation.assigned_member_id.is_(None))
     if fila == "aguardando":

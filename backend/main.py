@@ -733,6 +733,35 @@ async def _ensure_visto_equipe_column():
         logger.exception("coluna visto_equipe_em não foi criada (a lista segue sem «não lidas»)")
 
 
+async def _ensure_conversa_fixada_table():
+    """Runtime DDL — conversa fixada no topo, por pessoa (02/12/2026). Tabela nova e pequena, SEM chave
+    estrangeira: criar não pede tranca em `ta_conversation` (que recebe escrita o tempo todo). A tranca de
+    aviso evita os 2 workers do uvicorn criarem ao mesmo tempo. Falhou: a lista segue, sem pinos."""
+    try:
+        from sqlalchemy import text as _sql_text
+
+        from core.db import db_context
+
+        async with db_context() as db:
+            await db.execute(_sql_text("SELECT pg_advisory_xact_lock(902122026)"))
+            await db.execute(
+                _sql_text(
+                    "CREATE TABLE IF NOT EXISTS ta_conversa_fixada ("
+                    " quem VARCHAR(40) NOT NULL,"
+                    " conversation_id INTEGER NOT NULL,"
+                    " tenant_id INTEGER NOT NULL,"
+                    " fixada_em TIMESTAMP NOT NULL DEFAULT NOW(),"
+                    " PRIMARY KEY (quem, conversation_id))"
+                )
+            )
+            await db.execute(
+                _sql_text("CREATE INDEX IF NOT EXISTS ix_ta_conversa_fixada_tenant_id ON ta_conversa_fixada (tenant_id)")
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("tabela ta_conversa_fixada não foi criada (a lista segue sem conversas fixadas)")
+
+
 async def _ensure_wa_preco_columns():
     """Runtime DDL — cobrança da Meta por mensagem em `ta_wa_envio_status` (12/11/2026).
 
@@ -832,6 +861,7 @@ async def startup():
     await _ensure_disparo_lote_tables()
     await _ensure_wa_preco_columns()
     await _ensure_visto_equipe_column()
+    await _ensure_conversa_fixada_table()
     await _ensure_callback_tables()
     await _ensure_ligacao_table()
     from services import registro_atividade

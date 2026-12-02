@@ -19,7 +19,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
+    or_,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -339,6 +341,21 @@ class TaConversation(Base):
     visto_equipe_em: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # FK lógica pra ta_connector.id — por QUAL número a conversa entrou. Antes só
     # havia `connector_kind` ("whatsapp" para todas as instâncias). Runtime DDL.
+
+
+class TaConversaFixada(Base):
+    """Conversa fixada no topo da lista, POR PESSOA (02/12/2026, como no WhatsApp): cada um fixa as suas e a
+    lista dos colegas não muda. Sem FK de propósito — criar a tabela não trava `ta_conversation` no boot; pino
+    de conversa apagada ou que a pessoa deixou de ver não casa com a lista e é limpo no próximo «fixar».
+    Runtime DDL (`main._ensure_conversa_fixada_table`)."""
+
+    __tablename__ = "ta_conversa_fixada"
+
+    # "m<member_id>" (pessoa da equipe) ou "u<user_id>" (o dono, que entra sem member_id)
+    quem: Mapped[str] = mapped_column(String(40), primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    fixada_em: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
 class TaMessageLog(Base):
@@ -950,3 +967,42 @@ class TaWaEnvioStatus(Base):
     crm_hist_ordem: Mapped[int] = mapped_column(Integer, nullable=False, default=-1, server_default="-1")
     subtipo_preco: Mapped[str | None] = mapped_column(String(32), nullable=True)  # paid_exempt (governo/ONG)
     origem_conversa: Mapped[str | None] = mapped_column(String(32), nullable=True)  # conversation.origin.type
+
+
+# ── Respondeu = leu (02/12/2026) ──────────────────────────────────────────────────────────────────────────────
+# O dono: «a bolinha diz que tem não lidas, mas nas conversas elas não estão lá». Medido: na M7, 90 das 197
+# conversas «não lidas» já tinham resposta de uma pessoa da equipe PELO CELULAR depois da família — no WhatsApp,
+# responder marca como lida; aqui só abrir a conversa no Agent marcava. A régua de 13/11 continua: resposta da IA
+# não conta como vista (a equipe precisa saber quem interagiu), e disparo também não (ninguém leu nada).
+# Um gatilho só, no momento da gravação, cobre todos os caminhos que gravam mensagem (painel, celular, card do CRM,
+# modelo, número oficial) sem mexer em cada um. Só AVANÇA o «visto» — nunca volta.
+# Quem é PESSOA: a mesma régua de `services/crm_primeira_resposta.e_resposta_humana` (decisão do dono, 30/11) —
+# `agent` sem exigir membro: o dono responde sem `member_id`, o número sem dono grava o eco do celular sem ele, e o
+# eco que chega antes da resposta do painel só ganha o membro depois, por UPDATE (que não passa por aqui).
+MARCA_DISPARO_NO_LOG = "Disparo"
+
+
+def resposta_humana(role: str | None, model_used: str | None) -> bool:
+    """Mensagem que uma PESSOA da equipe mandou para o contato (não a IA, não disparo em massa). Puro."""
+    return role == "agent" and not (model_used or "").startswith(MARCA_DISPARO_NO_LOG)
+
+
+@event.listens_for(TaMessageLog, "after_insert")
+def _respondeu_e_leu(_mapper, connection, target) -> None:
+    if not resposta_humana(target.role, target.model_used) or not target.conversation_id:
+        return
+    t = TaConversation.__table__
+    quando = target.created_at or func.now()
+    try:
+        # SAVEPOINT: se isto falhar, a mensagem continua gravada (o «lida» é enfeite, a mensagem não)
+        with connection.begin_nested():
+            connection.execute(
+                t.update()
+                .where(t.c.id == target.conversation_id)
+                .where(or_(t.c.visto_equipe_em.is_(None), t.c.visto_equipe_em < quando))
+                .values(visto_equipe_em=quando)
+            )
+    except Exception:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).warning("respondeu-e-leu falhou conv=%s", target.conversation_id, exc_info=True)

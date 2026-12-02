@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import toast from "react-hot-toast";
@@ -6,7 +6,7 @@ import {
   Check, CheckCheck, CircleAlert, MessageSquare, MessageSquareDot, MessageSquarePlus, RefreshCw, X, User, Hand, Bot, CheckCircle2, Trash2, Inbox, ArrowUp,
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
-  CalendarDays, Columns2, Layers, Phone,
+  CalendarDays, Columns2, Layers, Phone, Pin, PinOff,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -20,6 +20,7 @@ import NovaConversa from "@/components/inbox/NovaConversa";
 import { EtiquetasDeMencao, ListaDeMencoes, MiniAvatar, useMencoes } from "@/components/inbox/Mencoes";
 import { COR_FORA_DA_LISTA, SeletorDeEtiquetas, type Etiqueta } from "@/components/inbox/Etiquetas";
 import NumeroNaLateral, { tituloComNumero, type InfoNumero } from "@/components/inbox/NumeroNaLateral";
+import { MenuDaConversa, type AcaoDaConversa } from "@/components/inbox/MenuDaConversa";
 import { usePresenca } from "@/lib/presenca";
 import { BordaArrastavel, useLarguraArrastavel } from "@/components/inbox/BordaArrastavel";
 import { BOTAO_COMPOSITOR, EmojiBotao, tempo, useGravadorVoz } from "@/components/inbox/Compositor";
@@ -162,6 +163,8 @@ interface Conversation {
   nao_lidas?: number;
   // 16/11/2026 (CCDA): desde quando a família espera resposta (falou por último, ninguém respondeu)
   aguardando_desde?: string | null;
+  // 02/12/2026: fixada no topo por quem está vendo (cada pessoa fixa as suas, como no WhatsApp)
+  fixada?: boolean;
   tags: string[];
   assigned_to: string | null;
   assigned_member_id: number | null;
@@ -284,9 +287,10 @@ function semRepetir(lista: Conversation[]): Conversation[] {
   return lista.filter((c) => (vistos.has(c.id) ? false : (vistos.add(c.id), true)));
 }
 
-/** Última mensagem mais nova primeiro — a ordem do servidor. */
+/** Fixadas primeiro, depois a última mensagem mais nova — a ordem do servidor (02/12/2026: fixadas). */
 function porData(lista: Conversation[]): Conversation[] {
   return [...lista].sort((a, b) => {
+    if (!!a.fixada !== !!b.fixada) return a.fixada ? -1 : 1;
     const x = a.last_message_at || "", y = b.last_message_at || "";
     return x === y ? b.id - a.id : x < y ? 1 : -1;
   });
@@ -305,6 +309,15 @@ function paramsDaLateral(nav: NavFilter): Record<string, string | number> {
     default: return {};
   }
 }
+
+/** Os botões de cima da lista, como no WhatsApp (02/12/2026). Somam com a lateral. */
+type Leitura = "tudo" | "nao_lidas" | "lidas" | "aguardando";
+const LEITURAS: { k: Leitura; label: string }[] = [
+  { k: "tudo", label: "Tudo" },
+  { k: "nao_lidas", label: "Não lidas" },
+  { k: "lidas", label: "Lidas" },
+  { k: "aguardando", label: "Aguardando" },
+];
 
 type NavFilter =
   | { type: "all" }
@@ -820,6 +833,9 @@ export default function ConversasPage() {
   maisRef.current = maisAntigas.length;
   const navRef = useRef<NavFilter>({ type: "all" });
   const abertaRef = useRef<number | null>(null);
+  // As fixadas da última página que o servidor mandou (02/12/2026). Fixada antiga não é da página por data:
+  // ao desafixar, ela NÃO desce para as antigas — senão vira o cursor de «Carregar mais» e pula conversas.
+  const fixadasRef = useRef<Set<number>>(new Set());
   /** Mudança numa conversa vale onde ela estiver: na lista, nas páginas antigas e na busca. */
   function mudarConvs(f: (lista: Conversation[]) => Conversation[]) {
     setConvs(f);
@@ -874,6 +890,12 @@ export default function ConversasPage() {
   const [mentions, setMentions] = useState<number[]>([]);
   const [cleanMenu, setCleanMenu] = useState(false);
   const [navFilter, setNavFilter] = useState<NavFilter>({ type: "all" });
+  const [leitura, setLeitura] = useState<Leitura>("tudo");
+  const leituraRef = useRef<Leitura>("tudo");
+  // Menu de uma conversa da lista (setinha ou botão direito), na posição do clique.
+  const [menuConversa, setMenuConversa] = useState<{ conv: Conversation; x: number; y: number } | null>(null);
+  // estável: o menu reinstala os ouvintes e o foco a cada troca desta função
+  const fecharMenuConversa = useCallback(() => setMenuConversa(null), []);
   const [search, setSearch] = useState("");
   // 09/11/2026 (M7): tela estreita. No notebook com o Windows em 125–150% (gente que precisa de
   // letra maior), o Atendimento dentro do CRM tem ~1.000 px: menu 208 + lista 340 + contato 384
@@ -1020,7 +1042,8 @@ export default function ConversasPage() {
     if (!params) return null;
     if (view) params.view = view;
     if (etiquetaRef.current) params.tag = etiquetaRef.current;
-    return { ...params, ...paramsDaLateral(navRef.current), limit: POR_PAGINA };
+    const l = leituraRef.current;
+    return { ...params, ...paramsDaLateral(navRef.current), ...(l !== "tudo" ? { leitura: l } : {}), limit: POR_PAGINA };
   }
 
   async function load(sc = scope, silent = false, view: "mentions" | "participating" | null = viewRef.current) {
@@ -1040,6 +1063,8 @@ export default function ConversasPage() {
     try {
       const { data } = await api.get<Conversation[]>("/conversations", { params });
       if (pedido !== pedidoRef.current) return;
+      const eramFixadas = fixadasRef.current;
+      fixadasRef.current = new Set(data.filter((c) => c.fixada).map((c) => c.id));
       if (!silent) {
         setMaisAntigas([]);
         setTemMais(data.length >= POR_PAGINA);
@@ -1050,11 +1075,13 @@ export default function ConversasPage() {
         const ids = new Set(data.map((c) => c.id));
         const fim = data.length >= POR_PAGINA ? data[data.length - 1].last_message_at || "" : null;
         // Chegou conversa nova no topo: a última da página desce para as antigas, em vez de sumir.
-        const desceram = fim === null ? [] : antes.filter((c) => !ids.has(c.id) && (c.last_message_at || "") <= fim);
+        const desceram = fim === null ? [] : antes.filter(
+          (c) => !ids.has(c.id) && !c.fixada && !eramFixadas.has(c.id) && (c.last_message_at || "") <= fim,
+        );
         if (desceram.length) setMaisAntigas((m) => semRepetir([...desceram, ...m]));
         // Em «Não lidas» e «Aguardando», a conversa aberta fica na lista mesmo depois de vista,
         // para não sumir debaixo de quem está lendo.
-        const fila = navRef.current.type === "unread" || navRef.current.type === "waiting";
+        const fila = navRef.current.type === "unread" || navRef.current.type === "waiting" || leituraRef.current !== "tudo";
         const aberta = fila ? antes.find((c) => c.id === abertaRef.current && !ids.has(c.id)) : undefined;
         return aberta ? porData([...data, aberta]) : data;
       });
@@ -1071,16 +1098,18 @@ export default function ConversasPage() {
   }
 
   async function carregarMais() {
-    const ultima = porData(todas)[todas.length - 1];
+    const porDataSemFixadas = todas.filter((c) => !c.fixada);
+    const ultima = porDataSemFixadas[porDataSemFixadas.length - 1];
     const params = paramsDaLista(scope, viewRef.current);
     if (!ultima || !params || carregandoMais) return;
     const nav = navRef.current;
+    const leituraAntes = leituraRef.current;
     setCarregandoMais(true);
     try {
       const { data } = await api.get<Conversation[]>("/conversations", {
         params: { ...params, antes_id: ultima.id, ...(ultima.last_message_at ? { antes_de: ultima.last_message_at } : {}) },
       });
-      if (nav !== navRef.current) return; // trocou de filtro no meio
+      if (nav !== navRef.current || leituraAntes !== leituraRef.current) return; // trocou de filtro no meio
       setMaisAntigas((m) => semRepetir([...m, ...data]));
       setTemMais(data.length >= POR_PAGINA);
     } catch {
@@ -1279,6 +1308,67 @@ export default function ConversasPage() {
   function marcarVisto(id: number) {
     mudarConvs((prev) => prev.map((x) => (x.id === id && x.nao_lidas ? { ...x, nao_lidas: 0 } : x)));
     api.post(`/conversations/${id}/visto`).catch(() => {});
+  }
+
+  const erroDaApi = (e: unknown) => {
+    const d = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+    return typeof d === "string" ? d : null;
+  };
+
+  // 02/12/2026 — como no WhatsApp: «Marcar como não lida» devolve a bolinha a partir da última mensagem do
+  // contato, para a equipe toda (é o mesmo «visto» da equipe). Fecha a conversa ANTES do pedido: aberta na tela,
+  // ela se marcaria lida de novo na próxima mensagem. Colega com ela aberta também a marca lida — é da equipe.
+  async function marcarNaoLida(c: Conversation) {
+    if (abertaRef.current === c.id) {
+      abertaRef.current = null;
+      setOpenId(null);
+      setOpenConv(null);
+    }
+    try {
+      const { data } = await api.post<{ nao_lidas: number }>(`/conversations/${c.id}/nao-lida`);
+      mudarConvs((prev) => prev.map((x) => (x.id === c.id ? { ...x, nao_lidas: Math.max(1, data.nao_lidas || 0) } : x)));
+      load(scope, true);
+    } catch (e) {
+      toast.error(erroDaApi(e) || "Não consegui marcar como não lida. Tente de novo.");
+    }
+  }
+
+  // Fixar no topo (02/12/2026): o pino é de quem fixou, até 3, como no WhatsApp.
+  async function alternarFixada(c: Conversation) {
+    const fixar = !c.fixada;
+    try {
+      if (fixar) await api.post(`/conversations/${c.id}/fixar`);
+      else await api.delete(`/conversations/${c.id}/fixar`);
+      mudarConvs((prev) => prev.map((x) => (x.id === c.id ? { ...x, fixada: fixar } : x)));
+      load(scope, true);
+    } catch (e) {
+      toast.error(erroDaApi(e) || (fixar ? "Não consegui fixar a conversa. Tente de novo." : "Não consegui desafixar. Tente de novo."));
+    }
+  }
+
+  function acoesDaConversa(c: Conversation): AcaoDaConversa[] {
+    const lida = !(c.nao_lidas || 0) || c.id === openId;
+    return [
+      lida
+        ? { chave: "nao-lida", icone: MessageSquareDot, rotulo: "Marcar como não lida", fazer: () => marcarNaoLida(c) }
+        : { chave: "lida", icone: CheckCheck, rotulo: "Marcar como lida", fazer: () => marcarVisto(c.id) },
+      c.fixada
+        ? { chave: "desafixar", icone: PinOff, rotulo: "Desafixar", fazer: () => alternarFixada(c) }
+        : { chave: "fixar", icone: Pin, rotulo: "Fixar no topo", fazer: () => alternarFixada(c) },
+    ];
+  }
+
+  // Os botões de cima da lista. «Não lidas» e «Aguardando» da lateral já são uma leitura: escolher um botão
+  // lá volta a lateral para «Todas», senão os dois filtros se anulariam.
+  function escolherLeitura(l: Leitura) {
+    setLeitura(l);
+    leituraRef.current = l;
+    if (navRef.current.type === "unread" || navRef.current.type === "waiting") {
+      const todasNav: NavFilter = { type: "all" };
+      setNavFilter(todasNav);
+      navRef.current = todasNav;
+    }
+    load(scope, false, viewRef.current);
   }
 
   // As outras conversas do contato: em qualquer número e de qualquer data, e não só entre as carregadas.
@@ -1602,6 +1692,10 @@ export default function ConversasPage() {
   function selectNav(nav: NavFilter) {
     setNavFilter(nav);
     navRef.current = nav;
+    if (nav.type === "unread" || nav.type === "waiting") {
+      setLeitura("tudo");
+      leituraRef.current = "tudo";
+    }
     const v = nav.type === "mentions" ? "mentions" : nav.type === "participants" ? "participating" : null;
     viewRef.current = v;
     etiquetaRef.current = nav.type === "tag" && etiquetas.length > 0 ? nav.value : null;
@@ -1659,7 +1753,10 @@ export default function ConversasPage() {
     return { rotulo, cadastros };
   };
 
-  const todas = maisAntigas.length ? semRepetir([...convs, ...maisAntigas]) : convs;
+  const todas = useMemo(
+    () => porData(maisAntigas.length ? semRepetir([...convs, ...maisAntigas]) : convs),
+    [convs, maisAntigas],
+  );
   const termoDaBusca = search.trim();
   // Achadas no servidor já casaram com o termo (inclusive sem acento e por telefone formatado).
   const doServidor = new Set(achadas && achadas.termo === termoDaBusca ? achadas.lista.map((c) => c.id) : []);
@@ -1676,6 +1773,9 @@ export default function ConversasPage() {
     // 16/11/2026 (CCDA) — «Aguardando resposta»: a família falou por último e ninguém respondeu (nem a
     // IA, nem a equipe). É o que pede ação; a aberta fica na lista, como em «Não lidas».
     if (navFilter.type === "waiting" && !(aguardando(c) || c.id === openId)) return false;
+    if (leitura === "nao_lidas" && !(c.nao_lidas || 0) && c.id !== openId) return false;
+    if (leitura === "lidas" && (c.nao_lidas || 0) > 0 && c.id !== openId) return false;
+    if (leitura === "aguardando" && !(aguardando(c) || c.id === openId)) return false;
     // menções/participantes já vêm filtradas do backend (view=…); aqui só a busca
     if (termoDaBusca && !doServidor.has(c.id)) {
       const q = termoDaBusca.toLowerCase();
@@ -1698,6 +1798,14 @@ export default function ConversasPage() {
     resumo
       ? resumo.agentes.filter((a) => a.nome === nome).reduce((n, a) => n + a.nao_lidas, 0)
       : naoLidasOnde((c) => c.agent_nome === nome);
+  const naoLidasDaLateral: number | null =
+    navFilter.type === "all" ? naoLidasCount
+    : navFilter.type === "channel" ? (resumo ? resumo.canais.find((x) => x.canal === navFilter.value)?.nao_lidas ?? 0 : naoLidasOnde((c) => (c.connector_kind || "outro") === navFilter.value))
+    : navFilter.type === "numero" ? (resumoDoNumero.get(navFilter.value)?.nao_lidas ?? naoLidasOnde((c) => c.canal_rotulo === navFilter.value))
+    : navFilter.type === "agent" ? naoLidasDoAgente(navFilter.value)
+    : navFilter.type === "tag" ? (resumo ? resumo.etiquetas.find((x) => x.nome === navFilter.value)?.nao_lidas ?? 0 : naoLidasOnde((c) => (c.tags || []).includes(navFilter.value)))
+    : navFilter.type === "team" ? (resumo ? resumo.times.find((x) => x.id === navFilter.value)?.nao_lidas ?? 0 : naoLidasOnde((c) => c.team_id === navFilter.value))
+    : null;
   const navTitle =
     navFilter.type === "all" ? "Todas as conversas"
     : navFilter.type === "unattended" ? "Não atendidas"
@@ -2054,6 +2162,29 @@ export default function ConversasPage() {
               className={`w-full h-8 pl-8 pr-3 text-[13px] rounded-[8px] bg-[#F1F3F5] dark:bg-[#16191f] text-[#262626] dark:text-slate-200 placeholder:text-[#262626]/40 dark:placeholder:text-[#6b7280] outline-none focus:shadow-[0_0_0_2px_#003083] dark:focus:shadow-[0_0_0_2px_#5b9bff] transition-shadow`}
             />
           </div>
+          {/* 02/12/2026 — leitura, como no WhatsApp: soma com a escolha da lateral (número, agente, etiqueta…) */}
+          <div className="flex items-center gap-1 mt-2 overflow-x-auto sidebar-scroll" role="group" aria-label="Filtrar por leitura">
+            {LEITURAS.map((o) => {
+              const ativo = leitura === o.k;
+              const n = o.k === "nao_lidas" ? naoLidasDaLateral : null;
+              return (
+                <button
+                  key={o.k}
+                  type="button"
+                  aria-pressed={ativo}
+                  onClick={() => escolherLeitura(o.k)}
+                  className={`shrink-0 h-7 px-2.5 inline-flex items-center gap-1.5 text-[12px] rounded-full border transition-colors ${
+                    ativo
+                      ? "border-transparent bg-[#003083]/[0.08] dark:bg-[#5b9bff]/[0.14] text-[#003083] dark:text-[#8ab4ff] font-medium"
+                      : `${FC.hair} text-[#262626]/[0.64] dark:text-[#8b93a0] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]`
+                  }`}
+                >
+                  {o.label}
+                  {n ? <span className="tabular-nums text-[11px] opacity-80">{n > 999 ? "999+" : n}</span> : null}
+                </button>
+              );
+            })}
+          </div>
           {/* abas de fila */}
           <div className="flex items-center gap-0.5 mt-2 overflow-x-auto sidebar-scroll">
             {scopeTabs.map((t) => (
@@ -2159,6 +2290,12 @@ export default function ConversasPage() {
                 <EmptyHint icon={Users} text="Você ainda não participa de nenhuma conversa (atribuída a você ou onde foi marcado)." />
               ) : navFilter.type === "waiting" ? (
                 <EmptyHint icon={Hourglass} text="Nenhuma família esperando resposta — toda mensagem que chegou já foi respondida, pela IA ou pela equipe." />
+              ) : leitura === "nao_lidas" ? (
+                <EmptyHint icon={CheckCheck} text="Nenhuma conversa não lida aqui — tudo o que chegou já foi visto." />
+              ) : leitura === "lidas" ? (
+                <EmptyHint icon={MessageSquareDot} text="Nenhuma conversa lida aqui — todas têm mensagem nova esperando." />
+              ) : leitura === "aguardando" ? (
+                <EmptyHint icon={Hourglass} text="Nenhuma família esperando resposta aqui — toda mensagem que chegou já foi respondida." />
               ) : navFilter.type === "tag" ? (
                 <EmptyHint icon={Tag} text={`Nenhuma conversa com #${navFilter.value}.`} />
               ) : (
@@ -2174,11 +2311,30 @@ export default function ConversasPage() {
                 const selected = c.id === openId;
                 const dot = STATUS_META[c.status]?.dot || STATUS_META.active.dot;
                 const naoLidas = selected ? 0 : c.nao_lidas || 0;
+                const menuAberto = menuConversa?.conv.id === c.id;
                 return (
-                  <button
+                  <div
                     key={c.id}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => openConversation(c)}
-                    className={`group w-full text-left px-3 py-3 flex items-start gap-3 transition-colors ${
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        openConversation(c);
+                      } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                        e.preventDefault();
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setMenuConversa({ conv: c, x: r.right - 220, y: r.top + 28 });
+                      }
+                    }}
+                    // botão direito abre o mesmo menu da setinha, como no WhatsApp
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setMenuConversa({ conv: c, x: e.clientX, y: e.clientY });
+                    }}
+                    className={`group w-full text-left px-3 py-3 flex items-start gap-3 cursor-pointer transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_#003083] dark:focus-visible:shadow-[inset_0_0_0_2px_#5b9bff] ${
                       selected ? "bg-[#003083]/[0.06] dark:bg-[#5b9bff]/[0.10]" : "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
                     }`}
                   >
@@ -2191,8 +2347,11 @@ export default function ConversasPage() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className={`text-[14px] ${naoLidas ? "font-semibold" : "font-medium"} text-[#262626] dark:text-[#e6e8eb] truncate`}>{name}</span>
+                        {c.fixada && (
+                          <Pin className={`ml-auto shrink-0 w-3 h-3 ${FC.mut}`} aria-label="Fixada no topo" />
+                        )}
                         <span
-                          className={`ml-auto shrink-0 text-[11px] tabular-nums ${
+                          className={`${c.fixada ? "" : "ml-auto "}shrink-0 text-[11px] tabular-nums ${
                             naoLidas ? "font-medium text-[#003083] dark:text-[#5b9bff]" : FC.sub
                           }`}
                           title={c.last_message_at ? fmtCompleta(c.last_message_at) : undefined}
@@ -2225,6 +2384,22 @@ export default function ConversasPage() {
                             {naoLidas > 99 ? "99+" : naoLidas}
                           </span>
                         )}
+                        <button
+                          type="button"
+                          aria-label="Mais opções da conversa"
+                          aria-haspopup="menu"
+                          aria-expanded={menuAberto}
+                          title="Mais opções"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const r = e.currentTarget.getBoundingClientRect();
+                            setMenuConversa(menuAberto ? null : { conv: c, x: r.right - 210, y: r.bottom + 4 });
+                          }}
+                          onKeyDown={(e) => e.stopPropagation()}
+                          className={`${menuAberto ? "inline-flex" : "hidden group-hover:inline-flex group-focus-within:inline-flex [@media(hover:none)]:inline-flex"} shrink-0 w-5 h-5 -my-0.5 items-center justify-center rounded-md text-[#262626]/50 dark:text-[#8b93a0] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] focus:outline-none focus-visible:shadow-[0_0_0_2px_#003083]`}
+                        >
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                       {(c.agent_nome || c.canal_rotulo || (c.tags || []).length > 0 || c.responsavel_member_id || c.assigned_member_id) && (
                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -2259,10 +2434,18 @@ export default function ConversasPage() {
                         </div>
                       )}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
+          )}
+          {menuConversa && (
+            <MenuDaConversa
+              x={menuConversa.x}
+              y={menuConversa.y}
+              acoes={acoesDaConversa(todas.find((x) => x.id === menuConversa.conv.id) ?? menuConversa.conv)}
+              fechar={fecharMenuConversa}
+            />
           )}
           {!loading && temMais && !termoDaBusca && filteredConvs.length > 0 && (
             <div className={`px-3 py-3 border-t ${FC.hair} flex justify-center`}>

@@ -19,13 +19,14 @@ from pydantic import BaseModel, field_validator
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import case, func, or_, select, text
 from sqlalchemy import update as sa_update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.auth import CurrentUser, get_current_user
 from core.db import get_db
 from core.encryption import decrypt
 from models import TaAgent, TaConnector, TaConversation, TaMessageLog
-from services import engine_client, filtro_conversas, nome_agenda, nome_crm
+from services import conversa_fixada, engine_client, filtro_conversas, nome_agenda, nome_crm
 from services import visao_conversas as visao
 from services.connectors import registry
 from services.connectors.base import ConnectorAttachment, ConnectorConfig, OutboundMessage
@@ -76,6 +77,8 @@ class ConversationOut(BaseModel):
     # 16/11/2026 (CCDA): desde quando a família espera resposta — falou por último e ninguém
     # respondeu depois (nem a IA, nem a equipe). None = não está esperando. Ver `_aguardando_desde`.
     aguardando_desde: datetime | None = None
+    # 02/12/2026 — fixada no topo por QUEM está vendo (cada pessoa fixa as suas, como no WhatsApp).
+    fixada: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -305,7 +308,10 @@ async def list_conversations(
     canal: str | None = Query(None, max_length=32),
     agente: str | None = Query(None, max_length=160),
     time_id: int | None = Query(None, alias="time"),
-    fila: Literal["nao_lidas", "aguardando", "nao_atendidas"] | None = None,
+    fila: Literal["nao_lidas", "lidas", "aguardando", "nao_atendidas"] | None = None,
+    # 02/12/2026 — os botões de cima da lista (Tudo · Não lidas · Lidas · Aguardando), como no WhatsApp. Somam
+    # com a lateral: o número escolhido + «Não lidas» mostra exatamente as que a bolinha do número conta.
+    leitura: Literal["nao_lidas", "lidas", "aguardando"] | None = None,
     contato: str | None = Query(None, max_length=255),
     busca: str | None = Query(None, max_length=80),
     # página seguinte: a última conversa já mostrada
@@ -346,6 +352,8 @@ async def list_conversations(
         cond.append(TaConversation.team_id == time_id)
     if fila:
         cond.append(filtro_conversas.condicao_fila(fila))
+    if leitura and leitura != fila:
+        cond.append(filtro_conversas.condicao_fila(leitura))
     if contato:
         cond.append(TaConversation.external_id == contato)
     # 12/11/2026 — etiqueta escolhida na lateral: o filtro é do SERVIDOR. Antes a tela filtrava só
@@ -380,18 +388,37 @@ async def list_conversations(
             )
     if busca and len(busca.strip()) >= 2:
         cond.append(TaConversation.id.in_(await _ids_da_busca(db, user, cond, busca.strip())))
+    # 02/12/2026 — as fixadas desta pessoa: no topo da PRIMEIRA página, se cabem no filtro (em «Não lidas», só
+    # se não lidas), e fora de todas as páginas, para nunca aparecerem duas vezes. A página normal encolhe na
+    # mesma conta, então «tem mais» (página cheia) continua dizendo a verdade.
+    # As «outras conversas do contato» (`contato=`) são histórico, não a caixa: ali o pino não muda a ordem.
+    fixadas_ids = [] if contato else await conversa_fixada.ids_fixados(db, user)
+    fixadas: list = []
+    if fixadas_ids:
+        if antes_id is None:
+            fixadas = list(
+                (
+                    await db.execute(
+                        select(TaConversation)
+                        .where(*cond, TaConversation.id.in_(fixadas_ids))
+                        .order_by(TaConversation.last_message_at.desc().nulls_last(), TaConversation.id.desc())
+                    )
+                ).scalars().all()
+            )[:limit]
+        cond.append(TaConversation.id.not_in(fixadas_ids))
     pagina = filtro_conversas.condicao_pagina(antes_de, antes_id)
     if pagina is not None:
         cond.append(pagina)
 
+    resto = limit - len(fixadas)  # a resposta nunca passa do `limit`
     stmt = (
         select(TaConversation)
         .where(*cond)
         .order_by(TaConversation.last_message_at.desc().nulls_last(), TaConversation.id.desc())
-        .limit(limit)
+        .limit(resto)
     )
 
-    convs = (await db.execute(stmt)).scalars().all()
+    convs = fixadas + (list((await db.execute(stmt)).scalars().all()) if resto > 0 else [])
     convs = await visao.conferir_saida(db, user, convs, "lista de conversas")
 
     # Nome do agente por conversa — pra UI separar DevSecOps / Tier Empresas / etc.
@@ -404,6 +431,7 @@ async def list_conversations(
 
     nao_lidas = await _nao_lidas(db, [c.id for c in convs])
     aguardando = await _aguardando_desde(db, [c.id for c in convs])
+    fixadas_set = set(fixadas_ids)
 
     out: list[ConversationOut] = []
     for c in convs:
@@ -452,6 +480,7 @@ async def list_conversations(
                 responsavel_origem=resp_origem,
                 nao_lidas=nao_lidas.get(c.id, 0),
                 aguardando_desde=aguardando.get(c.id),
+                fixada=c.id in fixadas_set,
             )
         )
     nomes = await nome_crm.nomes_do_crm(user.tenant_id, [o.external_id for o in out])
@@ -535,6 +564,76 @@ async def marcar_visto(
     conv.visto_equipe_em = datetime.utcnow()
     await db.commit()
     return {"ok": True, "visto_equipe_em": conv.visto_equipe_em.isoformat()}
+
+
+@router.post("/{conversation_id}/nao-lida", response_model=dict)
+async def marcar_nao_lida(
+    conversation_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """«Marcar como não lida», como no WhatsApp (02/12/2026). A leitura é da EQUIPE — uma marca por conversa —,
+    então vale para todos que enxergam a conversa. A última mensagem do contato volta a contar como não lida;
+    conversa que já está não lida fica como está (não encolhe a contagem de quem ainda não leu)."""
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    ultima = (
+        await db.execute(
+            select(func.max(TaMessageLog.created_at)).where(
+                TaMessageLog.conversation_id == conv.id, TaMessageLog.role == "user"
+            )
+        )
+    ).scalar()
+    if ultima is None:
+        raise HTTPException(
+            409, "Esta conversa ainda não tem mensagem do contato, então não há o que marcar como não lida."
+        )
+    if conv.visto_equipe_em is not None and conv.visto_equipe_em >= ultima:
+        conv.visto_equipe_em = ultima - timedelta(microseconds=1)
+        await db.commit()
+    n = (await _nao_lidas(db, [conv.id])).get(conv.id, 0)
+    return {"ok": True, "nao_lidas": n}
+
+
+@router.post("/{conversation_id}/fixar", response_model=dict)
+async def fixar_conversa(
+    conversation_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fixa a conversa no topo da lista DESTA pessoa (02/12/2026), até `conversa_fixada.MAX_FIXADAS`."""
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    agent_ids = await _tenant_agent_ids(db, user.tenant_id)
+    visiveis = [TaConversation.agent_id.in_(agent_ids), await visao.filtro_para(db, user)]
+    try:
+        await conversa_fixada.fixar(db, user, conv.id, visiveis)
+    except conversa_fixada.LimiteDeFixadas:
+        raise HTTPException(
+            409,
+            f"Você já fixou {conversa_fixada.MAX_FIXADAS} conversas. "
+            "O que fazer: desafixe uma delas para fixar esta.",
+        ) from None
+    except IntegrityError:
+        # dois cliques ao mesmo tempo: o outro já fixou
+        await db.rollback()
+    return {"ok": True, "fixada": True}
+
+
+@router.delete("/{conversation_id}/fixar", response_model=dict)
+async def desafixar_conversa(
+    conversation_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Tira o pino desta pessoa. Não confere a conversa: só apaga o que é dela (e serve para conversa que ela
+    deixou de enxergar)."""
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    await conversa_fixada.desafixar(db, user, conversation_id)
+    return {"ok": True, "fixada": False}
 
 
 async def _completar_com_agenda(db: AsyncSession, tenant_id: int | None, outs: list[ConversationOut]) -> None:
