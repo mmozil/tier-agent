@@ -207,6 +207,13 @@ def main() -> int:
     if not segredo:
         log("SECOPS_WEBHOOK_SECRET ausente em " + CONF)
         return 2
+    # O alerts@ cai num marcador fora da caixa de entrada, junto com o resto do SecOps (em 09/12
+    # tinha 434 não lidas) — IA parada lá dentro é o mesmo que nenhum aviso. Estes avisos vão para
+    # caixas lidas todo dia (AGENT_SAUDE_EMAIL_TO na conf), SEM o alerts@ junto: ele é apelido da
+    # mesma caixa, o Gmail entrega uma cópia só e o filtro dele a tira da entrada.
+    destino = (cfg.get("AGENT_SAUDE_EMAIL_TO") or "").strip()
+    if destino:
+        os.environ["ALERT_EMAIL_TO_OVERRIDE"] = destino
     agora = time.time()
     estado = carregar_estado()
     ok, dados = consultar(segredo)
