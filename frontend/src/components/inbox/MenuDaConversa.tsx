@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { FC } from "@/components/ds/fc";
@@ -14,17 +14,20 @@ export interface AcaoDaConversa {
 /**
  * Menu de uma conversa da lista, como o do WhatsApp: abre pela setinha da linha ou pelo botão direito.
  * Fica preso à tela (nunca sai pela borda) e fecha com clique fora, Esc, rolagem ou janela redimensionada.
+ * 09/12/2026 — também é o menu do botão direito no BALÃO; `cabecalho` é a fileira de emojis de reagir.
  */
 export function MenuDaConversa({
   x,
   y,
   acoes,
   fechar,
+  cabecalho,
 }: {
   x: number;
   y: number;
   acoes: AcaoDaConversa[];
   fechar: () => void;
+  cabecalho?: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState({ left: x, top: y });
@@ -93,6 +96,7 @@ export function MenuDaConversa({
       }}
       className={`fixed z-50 min-w-[210px] py-1 bg-white dark:bg-[#16191f] border ${FC.hair} rounded-xl shadow-lg`}
     >
+      {cabecalho && <div className={`px-2 pt-0.5 pb-1.5 mb-1 border-b ${FC.hair}`}>{cabecalho}</div>}
       {acoes.map((a) => (
         <button
           key={a.chave}

@@ -6,7 +6,7 @@ import {
   Check, CheckCheck, CircleAlert, MessageSquare, MessageSquareDot, MessageSquarePlus, RefreshCw, X, User, Hand, Bot, CheckCircle2, Trash2, Inbox, ArrowUp,
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
-  CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck,
+  CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck, Reply, Pencil,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -14,7 +14,7 @@ import { api } from "@/lib/api";
 import CannedPicker from "@/components/CannedPicker";
 import MidiaDaMensagem, { linkificar, type Anexo } from "@/components/inbox/MidiaDaMensagem";
 import TarefasCrm from "@/components/inbox/TarefasCrm";
-import { BarraDeReacao, ChipsDeReacao, type Reacoes } from "@/components/inbox/Reacoes";
+import { BarraDeReacao, ChipsDeReacao, EMOJIS_DE_REACAO, type Reacoes } from "@/components/inbox/Reacoes";
 import { BotaoEditar, EditorDoBalao, podeEditarMensagem } from "@/components/inbox/Edicao";
 import { BotaoResponder, CitacaoNoBalao, FaixaRespondendo, autorDaCitacao, podeCitar, trechoDoBalao, type Citacao } from "@/components/inbox/Citacao";
 import NovaConversa from "@/components/inbox/NovaConversa";
@@ -904,6 +904,9 @@ export default function ConversasPage() {
   const [menuConversa, setMenuConversa] = useState<{ conv: Conversation; x: number; y: number } | null>(null);
   // estável: o menu reinstala os ouvintes e o foco a cada troca desta função
   const fecharMenuConversa = useCallback(() => setMenuConversa(null), []);
+  // 09/12/2026 — botão direito no BALÃO abre o menu da mensagem, como no WhatsApp (antes vinha o do navegador).
+  const [menuMsg, setMenuMsg] = useState<{ m: Message; x: number; y: number; selecao: string } | null>(null);
+  const fecharMenuMsg = useCallback(() => setMenuMsg(null), []);
   // 02/12/2026 (o Augusto, «igual ao WhatsApp»): marcar várias como lidas — todas da lista, ou as escolhidas.
   const [menuLista, setMenuLista] = useState(false);
   const [selecionando, setSelecionando] = useState(false);
@@ -1518,6 +1521,7 @@ export default function ConversasPage() {
     setNoteMode(false);
     setMentions([]);
     setCitando(null);
+    setMenuMsg(null);
     setLoadingMsgs(true);
     setMsgs([]);
     try {
@@ -1734,6 +1738,65 @@ export default function ConversasPage() {
     setCitando(m);
     setNoteMode(false);
     requestAnimationFrame(() => taRef.current?.focus());
+  }
+
+  /** Reagir/tirar a reação — a barra do hover e o menu do botão direito usam o mesmo caminho. */
+  async function reagir(m: Message, emoji: string) {
+    if (!openConv) return;
+    try {
+      const { data } = await api.post<{ reacoes: Reacoes }>(
+        `/conversations/${openConv.id}/mensagens/${m.id}/reacao`,
+        { emoji },
+      );
+      setMsgs((prev) => prev.map((x) => (x.id === m.id ? { ...x, reacoes_json: data.reacoes } : x)));
+    } catch (e: any) {
+      const d = e?.response?.data?.detail;
+      toast.error(typeof d === "string" ? d : "Não consegui reagir");
+    }
+  }
+
+  async function abrirDebug(m: Message) {
+    try {
+      const { data } = await api.get(`/conversations/${openConv?.id}/debug/${m.id}`);
+      setDebugMsg(data);
+    } catch {
+      toast.error("Falha ao carregar debug");
+    }
+  }
+
+  /** Pode reagir pelo painel? Só no QR, em mensagem com chave do WhatsApp. */
+  function podeReagir(m: Message) {
+    return !!m.wa_message_id && openConv?.connector_kind === "whatsapp" && editandoId !== m.id;
+  }
+
+  /** O que o menu do balão oferece — só o que o sistema já faz com aquela mensagem, naquele canal. */
+  function acoesDaMensagem(m: Message, selecao: string): AcaoDaConversa[] {
+    const acoes: AcaoDaConversa[] = [];
+    const texto = m.content && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(m.content.trim()) ? m.content : "";
+    if (openConv && openConv.status !== "closed" && editandoId !== m.id && podeCitar(m, openConv.connector_kind)) {
+      acoes.push({ chave: "responder", icone: Reply, rotulo: "Responder", fazer: () => citar(m) });
+    }
+    if (selecao || texto) {
+      acoes.push({
+        chave: "copiar",
+        icone: Copy,
+        rotulo: selecao ? "Copiar seleção" : "Copiar",
+        fazer: () => {
+          navigator.clipboard
+            .writeText(selecao || texto)
+            .then(() => toast.success("Copiado"))
+            .catch(() => toast.error("Não consegui copiar"));
+        },
+      });
+    }
+    if (openConv && editandoId !== m.id && podeEditarMensagem(m, me?.member_id)) {
+      acoes.push({ chave: "editar", icone: Pencil, rotulo: "Editar", fazer: () => setEditandoId(m.id) });
+    }
+    if (m.role === "assistant") {
+      acoes.push({ chave: "ensinar", icone: GraduationCap, rotulo: "Ensinar o agente", fazer: () => openTeach(m) });
+      acoes.push({ chave: "debug", icone: Search, rotulo: "Ver o prompt enviado à IA", fazer: () => abrirDebug(m) });
+    }
+    return acoes;
   }
 
   /** Clicar na citação leva até o balão original e o faz piscar. */
@@ -2694,6 +2757,42 @@ export default function ConversasPage() {
               })}
             </div>
           )}
+          {menuMsg && (
+            <MenuDaConversa
+              x={menuMsg.x}
+              y={menuMsg.y}
+              acoes={acoesDaMensagem(menuMsg.m, menuMsg.selecao)}
+              fechar={fecharMenuMsg}
+              cabecalho={
+                podeReagir(menuMsg.m) ? (
+                  <div className="flex items-center gap-0.5" aria-label="Reagir">
+                    {EMOJIS_DE_REACAO.map((emo) => {
+                      // a versão mais nova da mensagem: a lista recarrega enquanto o menu está aberto
+                      const atual = (msgs.find((x) => x.id === menuMsg.m.id) ?? menuMsg.m).reacoes_json?.nosso?.emoji === emo;
+                      return (
+                        <button
+                          key={emo}
+                          type="button"
+                          title={atual ? "Tirar a reação" : `Reagir com ${emo}`}
+                          aria-pressed={atual}
+                          onClick={() => {
+                            const alvo = menuMsg.m;
+                            fecharMenuMsg();
+                            void reagir(alvo, atual ? "" : emo);
+                          }}
+                          className={`h-8 w-8 rounded-full text-[17px] leading-none transition-transform hover:scale-125 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#003083]/40 ${
+                            atual ? "bg-[#003083]/[0.08] dark:bg-[#5b9bff]/[0.16]" : ""
+                          }`}
+                        >
+                          {emo}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : undefined
+              }
+            />
+          )}
           {menuConversa && (
             <MenuDaConversa
               x={menuConversa.x}
@@ -2978,6 +3077,18 @@ export default function ConversasPage() {
                 return (
                   <div key={m.id} id={`msg-${m.id}`} className={`flex flex-col ${isUser ? "items-start" : "items-end"}`}>
                     <div
+                      // Botão direito = menu da mensagem (09/12/2026). Link, mídia e o editor aberto seguem com o
+                      // menu do navegador (abrir em nova aba, salvar imagem, corretor); Shift+direito também.
+                      onContextMenu={(e) => {
+                        const alvo = e.target as Element;
+                        if (e.shiftKey || alvo.closest("a, img, video, audio, textarea, input")) return;
+                        const sel = window.getSelection();
+                        const selecao =
+                          sel && !sel.isCollapsed && sel.anchorNode && e.currentTarget.contains(sel.anchorNode) ? sel.toString().trim() : "";
+                        if (!acoesDaMensagem(m, selecao).length && !podeReagir(m)) return;
+                        e.preventDefault();
+                        setMenuMsg({ m, x: e.clientX, y: e.clientY, selecao });
+                      }}
                       className={`group relative max-w-[78%] px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words shadow-[0_1px_1px_rgba(0,0,0,0.04)] transition-shadow duration-500 ${
                         destacada === m.id ? "ring-2 ring-[#003083]/40 dark:ring-[#8ab4ff]/50" : ""
                       } ${
@@ -3032,23 +3143,8 @@ export default function ConversasPage() {
                         <BotaoResponder lado={lado} onClick={() => citar(m)} />
                       )}
                       {/* Reagir pelo painel ainda é só no QR — o oficial também guarda a chave agora (para citar). */}
-                      {m.wa_message_id && openConv && openConv.connector_kind === "whatsapp" && editandoId !== m.id && (
-                        <BarraDeReacao
-                          lado={lado}
-                          atual={m.reacoes_json?.nosso?.emoji}
-                          onReagir={async (emoji) => {
-                            try {
-                              const { data } = await api.post<{ reacoes: Reacoes }>(
-                                `/conversations/${openConv.id}/mensagens/${m.id}/reacao`,
-                                { emoji },
-                              );
-                              setMsgs((prev) => prev.map((x) => (x.id === m.id ? { ...x, reacoes_json: data.reacoes } : x)));
-                            } catch (e: any) {
-                              const d = e?.response?.data?.detail;
-                              toast.error(typeof d === "string" ? d : "Não consegui reagir");
-                            }
-                          }}
-                        />
+                      {openConv && podeReagir(m) && (
+                        <BarraDeReacao lado={lado} atual={m.reacoes_json?.nosso?.emoji} onReagir={(emoji) => reagir(m, emoji)} />
                       )}
                     </div>
                     <ChipsDeReacao reacoes={m.reacoes_json ?? null} lado={lado} />
@@ -3060,14 +3156,7 @@ export default function ConversasPage() {
                       {!isUser && !isAgent && (
                         <>
                           <button
-                            onClick={async () => {
-                              try {
-                                const { data } = await api.get(`/conversations/${openConv?.id}/debug/${m.id}`);
-                                setDebugMsg(data);
-                              } catch {
-                                toast.error("Falha ao carregar debug");
-                              }
-                            }}
+                            onClick={() => abrirDebug(m)}
                             className="hover:text-[#003083] dark:hover:text-[#5b9bff] transition-colors"
                             title="Ver o prompt exato enviado ao LLM"
                           >
