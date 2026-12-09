@@ -407,7 +407,7 @@ async def _apply_agent_model(
     if not llm_model and base is provider:
         return provider
 
-    return TaLlmProvider(
+    eff = TaLlmProvider(
         provider=base.provider,
         api_key_enc=base.api_key_enc,
         default_model=llm_model or base.default_model,
@@ -417,6 +417,12 @@ async def _apply_agent_model(
         timeout_s=base.timeout_s,
         fallback_chain_json=base.fallback_chain_json or [],
     )
+    # A cópia não tem `id` (de propósito: não é a linha do banco). A saúde precisa saber de QUAL
+    # credencial é a falha — sem isto o 402 do agente com modelo próprio nunca virava aviso
+    # (revisão de 09/12: era exatamente o agente 26 da CCDA). Atributo comum, fora do mapeamento.
+    eff._saude_pid = base.id
+    eff._saude_tenant = base.tenant_id
+    return eff
 
 
 def _base_url(p: TaLlmProvider) -> str:
@@ -704,13 +710,14 @@ def _saude_llm(p: TaLlmProvider, erro: Exception | None) -> None:
     try:
         from services import saude
 
-        pid = getattr(p, "id", None)
+        pid = getattr(p, "id", None) or getattr(p, "_saude_pid", None)
         if not pid:
             return
+        tenant = getattr(p, "tenant_id", None) or getattr(p, "_saude_tenant", None)
         if erro is None:
             saude.ok(f"llm:{pid}")
         else:
-            saude.falha(f"llm:{pid}", getattr(p, "tenant_id", None), saude.classificar_erro_llm(erro), str(erro))
+            saude.falha(f"llm:{pid}", tenant, saude.classificar_erro_llm(erro), str(erro))
     except Exception:  # noqa: BLE001
         logger.debug("saude do provedor não registrada", exc_info=True)
 

@@ -47,10 +47,39 @@ SILENCIO_SEM_RESPOSTA = timedelta(minutes=30)  # e a IA não respondeu NINGUÉM 
 
 _RE_STATUS = re.compile(r"retornou (\d{3})")
 _RE_SEGREDO = re.compile(r"(sk-[A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]+")
+# A moderação do provedor devolve o TEXTO da família no erro (`flagged_input`); ele não pode ir para
+# e-mail, WhatsApp de alerta nem banco (revisão de 09/12).
+# (aspas de fechamento opcionais: o corpo do erro pode vir cortado no meio do texto)
+_RE_TEXTO_DO_CLIENTE = re.compile(r'("flagged_input"\s*:\s*)("(?:\\.|[^"\\])*"?|\[[^\]]*\]?)')
+
+# Erro do PEDIDO (uma conversa longa demais, um texto barrado pela moderação), não da conta: passa
+# na próxima mensagem — conta como passageiro, nunca como «chave» ou «modelo» (que avisam na 1ª).
+_SINAIS_DO_PEDIDO = (
+    "moderation",
+    "flagged",
+    "context length",
+    "context_length",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+)
+_SINAIS_DE_MODELO = (
+    "model not found",
+    "does not exist",
+    "invalid model",
+    "not a valid model",
+    "no endpoints found",
+    "unknown model",
+    "model_not_found",
+    "decommissioned",
+    "deprecated",
+    "not supported",
+)
 
 _BG: set = set()
 _OK_VISTO: dict[str, float] = {}
 _OK_INTERVALO_S = 60.0
+_VIVO_VISTO: dict[str, float] = {}
 
 
 def classificar_erro_llm(err: BaseException | str) -> str:
@@ -69,11 +98,13 @@ def classificar_erro_llm(err: BaseException | str) -> str:
         or "openrouter_credits" in baixo
     ):
         return "credito"
+    if any(k in baixo for k in _SINAIS_DO_PEDIDO):
+        return "outro"
     if code in (401, 403):
         return "chave"
     if code == 429:
         return "limite"
-    if code in (400, 404) and ("model" in baixo or "modelo" in baixo):
+    if code in (400, 404) and any(k in baixo for k in _SINAIS_DE_MODELO):
         return "modelo"
     if code is not None and code >= 500:
         return "provedor_fora"
@@ -84,7 +115,8 @@ def classificar_erro_llm(err: BaseException | str) -> str:
 
 
 def _limpo(detalhe: str | None) -> str:
-    return _RE_SEGREDO.sub(r"\1…", (detalhe or "").strip())[:300]
+    s = _RE_TEXTO_DO_CLIENTE.sub(r'\1"…"', (detalhe or "").strip())
+    return _RE_SEGREDO.sub(r"\1…", s)[:300]
 
 
 def _disparar(coro) -> None:
@@ -115,6 +147,39 @@ def ok(chave: str) -> None:
         return
     _OK_VISTO[chave] = agora
     _disparar(_gravar_ok(chave))
+
+
+def vivo(agent_id: int | None) -> None:
+    """Sinal de vida do agente quando ele decide NÃO responder (persona com `[SILENCIO]`, LLM desligada
+    de propósito). Sem isso o vigia lê a falta de resposta como IA calada (revisão de 09/12: a M7 à
+    noite daria aviso crítico falso). No máximo uma escrita por minuto por agente e por processo."""
+    if not agent_id:
+        return
+    chave = f"vivo:{agent_id}"
+    agora = time.monotonic()
+    if agora - _VIVO_VISTO.get(chave, -1e12) < _OK_INTERVALO_S:
+        return
+    _VIVO_VISTO[chave] = agora
+    _disparar(_gravar_vivo(chave))
+
+
+async def _gravar_vivo(chave: str) -> None:
+    try:
+        from sqlalchemy import text
+
+        from core.db import db_context
+
+        async with db_context() as db:
+            await db.execute(
+                text(
+                    "INSERT INTO ta_saude (chave, tipo, falhas, ultimo_ok_em) VALUES (:c, 'vivo', 0, :agora)"
+                    " ON CONFLICT (chave) DO UPDATE SET ultimo_ok_em = EXCLUDED.ultimo_ok_em"
+                ),
+                {"c": chave, "agora": datetime.utcnow()},
+            )
+            await db.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("saude: sinal de vida não gravado chave=%s", chave, exc_info=True)
 
 
 async def _gravar_falha(chave: str, tenant_id: int | None, tipo: str, detalhe: str) -> None:
@@ -232,6 +297,7 @@ def problema_de_falha(r: dict) -> dict | None:
         return {
             "chave": chave.replace(":", "_"),
             "tenant_id": r.get("tenant_id"),
+            "agent_id": r.get("agent_id"),  # explica o silêncio só DESTE agente, não do tenant inteiro
             "tipo": "envio",
             "severidade": "critico",
             "titulo": f"Respostas não saem pelo número {numero} de {tenant}",
@@ -293,6 +359,15 @@ def problema_do_motor(total: int, sem_resposta: int) -> dict | None:
     }
 
 
+def contar_sem_resposta(falas: list[datetime], sinal_de_vida: datetime | None) -> tuple[int, datetime | None]:
+    """Conversas que chegaram DEPOIS do último sinal de vida do agente (resposta ou silêncio de
+    propósito). O que chegou antes não prova que a IA está calada AGORA: ela viveu depois — é fila
+    antiga (ex.: as conversas que ficaram para trás antes de recarregar o crédito) ou silêncio
+    escolhido. Devolve (quantas, a mais antiga)."""
+    depois = [f for f in falas if sinal_de_vida is None or f > sinal_de_vida]
+    return len(depois), (min(depois) if depois else None)
+
+
 def problema_de_silencio(a: dict) -> dict | None:
     """Agente com conversas esperando e nenhuma resposta da IA há um tempo — a rede de segurança
     para a causa que não deixou falha gravada."""
@@ -302,6 +377,9 @@ def problema_de_silencio(a: dict) -> dict | None:
     ultima = a.get("ultima_resposta")
     agora = a.get("agora") or datetime.utcnow()
     if ultima and agora - ultima < SILENCIO_SEM_RESPOSTA:
+        return None
+    vivo_em = a.get("vivo_em")
+    if vivo_em and agora - vivo_em < SILENCIO_SEM_RESPOSTA:
         return None
     tenant = a.get("tenant_nome") or f"tenant {a.get('tenant_id')}"
     espera = a.get("mais_antiga")
@@ -333,15 +411,21 @@ def problema_de_silencio(a: dict) -> dict | None:
     }
 
 
-def silencios_para_problemas(silencios: list[dict], tenants_explicados: set) -> list[dict]:
-    """Silêncio de um tenant que JÁ tem a causa avisada (crédito, chave, envio…) continua na lista com
-    `silenciar`: o vigia guarda o estado sem avisar de novo. Tirar da lista faria o vigia ler «sumiu» e
-    mandar um «Resolvido» falso no minuto em que o 402 fosse gravado (visto no ensaio de 09/12)."""
+def silencios_para_problemas(
+    silencios: list[dict], tenants_explicados: set, agentes_explicados: set | None = None
+) -> list[dict]:
+    """Silêncio que JÁ tem a causa avisada continua na lista com `silenciar`: o vigia guarda o estado
+    sem avisar de novo. Tirar da lista faria o vigia ler «sumiu» e mandar um «Resolvido» falso no
+    minuto em que o 402 fosse gravado (visto no ensaio de 09/12).
+
+    A causa explica: falha de MODELO → todos os agentes do tenant (a credencial é do tenant); falha de
+    ENVIO → só o agente daquele número (revisão de 09/12: o número A caído escondia o agente B)."""
+    agentes_explicados = agentes_explicados or set()
     out = []
     for a in silencios:
         p = problema_de_silencio(a)
         if p:
-            if a.get("tenant_id") in tenants_explicados:
+            if a.get("tenant_id") in tenants_explicados or a.get("agent_id") in agentes_explicados:
                 p["silenciar"] = True
             out.append(p)
     return out
@@ -359,14 +443,22 @@ async def _falhas(db) -> list[dict]:
                 text(
                     "SELECT s.chave, s.tenant_id, s.tipo, s.falhas, s.primeira_falha_em, s.ultimo_erro_em, s.detalhe,"
                     "       t.nome AS tenant_nome, p.provider AS provedor, p.default_model AS modelo,"
-                    "       CASE WHEN s.chave LIKE 'llm:%' THEN COALESCE(p.active, FALSE)"
+                    # Provedor só conta se ainda está EM USO: o padrão do tenant (mesma ordem do
+                    # `_load_provider`) ou o escolhido por um agente ativo. Credencial trocada e deixada
+                    # ligada não fica 7 dias avisando «sem crédito» nem escondendo o silêncio do tenant.
+                    "       CASE WHEN s.chave LIKE 'llm:%' THEN COALESCE(p.active, FALSE) AND ("
+                    "                 EXISTS (SELECT 1 FROM ta_agent ag"
+                    "                          WHERE ag.active IS TRUE AND ag.llm_provider_id = p.id)"
+                    "              OR p.id = (SELECT p2.id FROM ta_llm_provider p2"
+                    "                          WHERE p2.tenant_id = p.tenant_id AND p2.active IS TRUE"
+                    "                          ORDER BY p2.priority ASC, p2.id DESC LIMIT 1))"
                     "            WHEN s.chave LIKE 'envio:%' THEN COALESCE(c.enabled, FALSE) ELSE TRUE END AS ativo,"
-                    "       c.kind AS conector_tipo, c.config_json_enc AS conector_cfg"
+                    "       c.agent_id AS agent_id, c.kind AS conector_tipo, c.config_json_enc AS conector_cfg"
                     "  FROM ta_saude s"
                     "  LEFT JOIN ta_tenant t ON t.id = s.tenant_id"
                     "  LEFT JOIN ta_llm_provider p ON s.chave = 'llm:' || p.id::text"
                     "  LEFT JOIN ta_connector c ON s.chave = 'envio:' || c.id::text"
-                    " WHERE s.falhas > 0 AND s.ultimo_erro_em > :limite"
+                    " WHERE s.falhas > 0 AND s.ultimo_erro_em > :limite AND s.tipo <> 'vivo'"
                 ),
                 {"limite": datetime.utcnow() - JANELA_REGISTRO},
             )
@@ -394,8 +486,10 @@ def _numero_do_cfg(cfg_enc: str) -> str | None:
         return None
 
 
-async def _numeros(db) -> tuple[list[dict], int, int]:
-    """Estado real, no motor, de cada número por QR ligado. Só leitura (não grava o status)."""
+async def _numeros(db) -> tuple[list[dict], int, list[int]]:
+    """Estado real, no motor, de cada número por QR ligado. Só leitura (não grava o status).
+    Devolve (números com estado, total consultado, ids que o motor NÃO respondeu) — o vigia não dá
+    «Resolvido» para quem não conseguiu consultar."""
     from sqlalchemy import text
 
     from core.encryption import decrypt
@@ -411,6 +505,7 @@ async def _numeros(db) -> tuple[list[dict], int, int]:
                     "  LEFT JOIN ta_tenant t ON t.id = a.tenant_id"
                     "  LEFT JOIN ta_member m ON m.id = c.member_id"
                     " WHERE c.kind = 'whatsapp' AND c.enabled IS TRUE"
+                    "   AND a.active IS TRUE AND COALESCE(t.status, 'active') IN ('active', 'suspended')"
                 )
             )
         )
@@ -431,17 +526,21 @@ async def _numeros(db) -> tuple[list[dict], int, int]:
     async def _um(cfg: dict) -> str | None:
         try:
             st = await asyncio.wait_for(engine_client.get_status(cfg["instance_id"], cfg["api_key"]), timeout=5)
-            return st.get("status") or "desconhecido"
+            return str(st.get("status") or "desconhecido").lower()
         except engine_client.EngineError as e:
-            return "disconnected" if e.status == 404 else None
+            if e.status == 404:
+                return "disconnected"
+            if e.status in (401, 403):
+                return "chave_recusada"  # a chave guardada no conector não vale mais: a IA também não envia
+            return None
         except Exception:  # noqa: BLE001 — timeout/rede: o motor não respondeu
             return None
 
     estados = await asyncio.gather(*(_um(cfg) for _, cfg in alvos))
-    out, sem_resposta = [], 0
+    out, sem_resposta = [], []
     for (d, _), st in zip(alvos, estados, strict=True):
         if st is None:
-            sem_resposta += 1
+            sem_resposta.append(d["id"])
             continue
         d["status"] = st
         out.append(d)
@@ -500,17 +599,15 @@ async def _silencios(db) -> list[dict]:
                 "agente": r["agente"],
                 "tenant_nome": r["tenant_nome"],
                 "tenant_status": r["tenant_status"],
-                "pendentes": 0,
-                "mais_antiga": None,
+                "falas": [],
                 "agora": agora,
             },
         )
-        a["pendentes"] += 1
-        if a["mais_antiga"] is None or r["ultima_fala"] < a["mais_antiga"]:
-            a["mais_antiga"] = r["ultima_fala"]
+        a["falas"].append(r["ultima_fala"])
 
-    candidatos = [a for a in por_agente.values() if a["pendentes"] >= SILENCIO_MIN_CONVERSAS]
+    candidatos = [a for a in por_agente.values() if len(a["falas"]) >= SILENCIO_MIN_CONVERSAS]
     if candidatos:
+        ids = [a["agent_id"] for a in candidatos]
         ult = (
             await db.execute(
                 text(
@@ -519,13 +616,23 @@ async def _silencios(db) -> list[dict]:
                     " WHERE m.role = 'assistant' AND cv.agent_id = ANY(:ids) AND m.created_at > :desde"
                     " GROUP BY cv.agent_id"
                 ),
-                {"ids": [a["agent_id"] for a in candidatos], "desde": agora - SILENCIO_JANELA},
+                {"ids": ids, "desde": agora - SILENCIO_JANELA},
             )
         ).all()
         mapa = {row[0]: row[1] for row in ult}
+        vivos = (
+            await db.execute(
+                text("SELECT chave, ultimo_ok_em FROM ta_saude WHERE chave = ANY(:chaves)"),
+                {"chaves": [f"vivo:{i}" for i in ids]},
+            )
+        ).all()
+        mapa_vivo = {int(row[0].split(":", 1)[1]): row[1] for row in vivos}
         for a in candidatos:
             a["ultima_resposta"] = mapa.get(a["agent_id"])
-    return candidatos
+            a["vivo_em"] = mapa_vivo.get(a["agent_id"])
+            sinal = max([x for x in (a["ultima_resposta"], a["vivo_em"]) if x], default=None)
+            a["pendentes"], a["mais_antiga"] = contar_sem_resposta(a.pop("falas"), sinal)
+    return [a for a in candidatos if a["pendentes"] >= SILENCIO_MIN_CONVERSAS]
 
 
 async def problemas(db) -> dict:
@@ -544,12 +651,14 @@ async def problemas(db) -> dict:
         logger.warning("saude: leitura das falhas gravadas falhou", exc_info=True)
         contagem["falhas_erro"] = True
         await db.rollback()
-    tenants_com_falha_de_ia = {p["tenant_id"] for p in lista}  # até aqui a lista só tem falhas de modelo/envio
+    # até aqui a lista só tem falhas de modelo/envio
+    tenants_com_falha_de_ia = {p["tenant_id"] for p in lista if p["tipo"] != "envio"}
+    agentes_com_falha_de_envio = {p.get("agent_id") for p in lista if p["tipo"] == "envio"} - {None}
 
     try:
         numeros, total, sem_resposta = await _numeros(db)
-        contagem.update(numeros_qr=total, motor_sem_resposta=sem_resposta)
-        motor = problema_do_motor(total, sem_resposta)
+        contagem.update(numeros_qr=total, motor_sem_resposta=len(sem_resposta), numeros_sem_resposta=sem_resposta)
+        motor = problema_do_motor(total, len(sem_resposta))
         if motor:
             lista.append(motor)
         for c in numeros:
@@ -564,7 +673,7 @@ async def problemas(db) -> dict:
     try:
         silencios = await _silencios(db)
         contagem["agentes_com_espera"] = len(silencios)
-        lista.extend(silencios_para_problemas(silencios, tenants_com_falha_de_ia))
+        lista.extend(silencios_para_problemas(silencios, tenants_com_falha_de_ia, agentes_com_falha_de_envio))
     except Exception:  # noqa: BLE001
         logger.warning("saude: vigia de silêncio falhou", exc_info=True)
         contagem["silencio_erro"] = True

@@ -40,10 +40,32 @@ ERRO_CCDA = (
         ("LLM x retornou 503: upstream", "provedor_fora"),
         ("LLM x retornou 400: messages vazio", "outro"),
         ("qualquer coisa", "outro"),
+        # Erro do PEDIDO, não da conta: passa na próxima mensagem (revisão de 09/12)
+        (
+            "LLM openai/gpt-4o retornou 400: This model's maximum context length is 128000 tokens",
+            "outro",
+        ),
+        (
+            'LLM x retornou 403: {"error":{"message":"Input flagged by moderation","metadata":'
+            '{"reasons":["harassment"],"flagged_input":"texto da familia"}}}',
+            "outro",
+        ),
+        ('LLM x retornou 400: {"error":{"message":"model is required"}}', "outro"),
     ],
 )
 def test_tipo_da_falha(erro, tipo):
     assert saude.classificar_erro_llm(RuntimeError(erro)) == tipo
+
+
+def test_detalhe_nao_leva_o_texto_da_familia():
+    erro = (
+        'LLM x retornou 403: {"error":{"metadata":{"reasons":["x"],'
+        '"flagged_input":"meu filho \\"Pedro\\" faltou hoje"}}}'
+    )
+    limpo = saude._limpo(erro)
+    assert "Pedro" not in limpo and "faltou" not in limpo and '"flagged_input":"…"' in limpo
+    cortado = 'LLM x retornou 403: {"error":{"metadata":{"flagged_input":"meu filho Pedro falt'
+    assert "Pedro" not in saude._limpo(cortado)
 
 
 def test_timeout_e_conexao_sao_provedor_fora():
@@ -201,6 +223,66 @@ def test_conta_suspensa_diz_o_motivo():
     assert "SUSPENSA" in p["corpo"]
 
 
+def test_silencio_de_proposito_recente_nao_e_ia_calada():
+    """M7 à noite: a persona manda não responder ([SILENCIO]) → o runtime grava sinal de vida."""
+    assert saude.problema_de_silencio(_sil(vivo_em=AGORA - timedelta(minutes=5))) is None
+    assert saude.problema_de_silencio(_sil(vivo_em=AGORA - timedelta(hours=2)))
+
+
+def test_fila_antiga_antes_do_sinal_de_vida_nao_conta():
+    """Depois de recarregar o crédito, as conversas que ficaram para trás não viram alarme: a IA viveu
+    depois delas. Só conta o que chegou depois da última resposta (ou silêncio de propósito)."""
+    sinal = AGORA - timedelta(hours=1)
+    antigas = [AGORA - timedelta(hours=h) for h in (5, 4, 3, 2)]
+    novas = [AGORA - timedelta(minutes=m) for m in (40, 30)]
+    assert saude.contar_sem_resposta(antigas + novas, sinal) == (2, AGORA - timedelta(minutes=40))
+    assert saude.contar_sem_resposta(antigas, None) == (4, AGORA - timedelta(hours=5))
+    assert saude.contar_sem_resposta([], sinal) == (0, None)
+
+
+def test_envio_caido_explica_so_o_silencio_do_proprio_agente():
+    lista = saude.silencios_para_problemas(
+        [_sil(agent_id=26, tenant_id=17), _sil(agent_id=20, tenant_id=17)], set(), {26}
+    )
+    por_chave = {p["chave"]: p for p in lista}
+    assert por_chave["silencio_26"].get("silenciar") is True
+    assert not por_chave["silencio_20"].get("silenciar")
+
+
+def test_envio_leva_o_agente_do_numero():
+    r = dict(
+        chave="envio:56",
+        tenant_id=17,
+        tipo="envio",
+        falhas=3,
+        primeira_falha_em=AGORA,
+        detalhe="x",
+        tenant_nome="CCDA",
+        numero="5511900000000",
+        ativo=True,
+        agent_id=26,
+    )
+    assert saude.problema_de_falha(r)["agent_id"] == 26
+
+
+# ── o 402 do agente com modelo próprio (era o caso da CCDA) ─────────────────────────────────
+
+
+def test_falha_do_agente_com_modelo_proprio_e_gravada(monkeypatch):
+    """`_apply_agent_model` devolve uma cópia SEM id quando o agente escolhe o modelo (agente 26 da CCDA:
+    `openai/gpt-4o`). Antes a falha dele não era gravada e o 402 nunca virava aviso."""
+    from models import TaLlmProvider
+    from services import tier_engine
+
+    gravado = []
+    monkeypatch.setattr(saude, "falha", lambda c, t, tipo, d: gravado.append((c, t, tipo)))
+    copia = TaLlmProvider(provider="openrouter", api_key_enc="x", default_model="openai/gpt-4o")
+    copia._saude_pid = 22
+    copia._saude_tenant = 17
+    tier_engine._saude_llm(copia, RuntimeError(ERRO_CCDA))
+    assert gravado == [("llm:22", 17, "credito")]
+
+
 # ── gravar sem pesar ─────────────────────────────────────────────────────────────────────────
 
 
@@ -219,6 +301,22 @@ def test_ok_escreve_no_maximo_uma_vez_por_minuto_e_falha_libera(monkeypatch):
     saude.falha("llm:1", 17, "credito", "x")
     saude.ok("llm:1")  # depois de uma falha, a próxima chamada boa zera NA HORA
     assert disparos == ["_gravar_ok", "_gravar_falha", "_gravar_ok"]
+
+
+def test_sinal_de_vida_escreve_no_maximo_uma_vez_por_minuto(monkeypatch):
+    disparos = []
+
+    def _conta(coro):
+        disparos.append(coro.__name__)
+        coro.close()
+
+    monkeypatch.setattr(saude, "_disparar", _conta)
+    monkeypatch.setattr(saude, "_VIVO_VISTO", {})
+    saude.vivo(26)
+    saude.vivo(26)
+    saude.vivo(None)
+    saude.vivo(20)
+    assert disparos == ["_gravar_vivo", "_gravar_vivo"]
 
 
 # ── assinatura da rota que o servidor lê ─────────────────────────────────────────────────────

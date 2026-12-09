@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import fcntl
 import hmac
 import json
 import os
@@ -181,6 +182,22 @@ def tratar(estado: dict, p: dict, agora: float) -> None:
     estado[chave] = s
 
 
+def nao_conferido(chave: str, contagem: dict, problemas: dict) -> bool:
+    """Sumir da lista só prova «resolvido» se aquela parte foi LIDA nesta rodada. Leitura que falhou,
+    motor fora ou número que o motor não respondeu = não se sabe; o estado fica como está (revisão de
+    09/12: motor caído dava «Resolvido: número desconectado»)."""
+    if chave.startswith(("llm_", "envio_")):
+        return bool(contagem.get("falhas_erro"))
+    if chave.startswith("numero_"):
+        if contagem.get("numeros_erro") or "motor_whatsapp" in problemas:
+            return True
+        sem = {f"numero_{i}" for i in contagem.get("numeros_sem_resposta") or []}
+        return chave in sem
+    if chave.startswith("silencio_"):
+        return bool(contagem.get("silencio_erro"))
+    return False
+
+
 def resolver(estado: dict, chave: str, agora: float) -> None:
     """Some da lista: se nunca foi avisado, esquece na hora; se foi, só dá «Resolvido» depois de
     `RESOLVER_APOS` rodadas seguidas fora — contagem que oscila (2↔3 conversas, número reconectando)
@@ -192,13 +209,13 @@ def resolver(estado: dict, chave: str, agora: float) -> None:
     s["ausente"] = s.get("ausente", 0) + 1
     if s["ausente"] < RESOLVER_APOS:
         return
-    estado.pop(chave)
-    avisar(
+    if avisar(
         f"Resolvido: {s.get('titulo') or chave}",
         f"Voltou ao normal às {hora_br(agora)} (durou {duracao(agora - s['primeiro'])}).",
         "info",
         chave + "_ok",
-    )
+    ):
+        estado.pop(chave)  # «Resolvido» que não saiu tenta de novo na próxima rodada
 
 
 def main() -> int:
@@ -214,6 +231,20 @@ def main() -> int:
     destino = (cfg.get("AGENT_SAUDE_EMAIL_TO") or "").strip()
     if destino:
         os.environ["ALERT_EMAIL_TO_OVERRIDE"] = destino
+    # A repetição é decidida AQUI (confirmar/reavisar); o throttle do mensageiro carimba antes de
+    # enviar e engoliria a nova tentativa de um aviso que falhou.
+    os.environ["ALERT_THROTTLE_SEC_OVERRIDE"] = "0"
+
+    # Uma rodada por vez: o timer e uma rodada à mão juntos duplicariam aviso ou perderiam estado.
+    trava = None
+    if not SECO:
+        os.makedirs(os.path.dirname(ESTADO), exist_ok=True)
+        trava = open(ESTADO + ".lock", "w")  # noqa: SIM115 — fica aberto a rodada inteira
+        try:
+            fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("outra rodada em andamento — saindo")
+            return 0
     agora = time.time()
     estado = carregar_estado()
     ok, dados = consultar(segredo)
@@ -242,10 +273,16 @@ def main() -> int:
         return 0
 
     problemas = {p["chave"]: p for p in dados.get("problemas") or []}
+    contagem = dados.get("contagem") or {}
+    # Estado salvo a CADA passo: cada aviso pode levar até 90 s, e o systemd mata a rodada em 240 s —
+    # salvar só no fim faria os mesmos avisos saírem de novo a cada 5 min.
     for p in problemas.values():
         tratar(estado, p, agora)
+        salvar_estado(estado)
     for chave in [c for c in estado if c not in problemas]:
-        resolver(estado, chave, agora)
+        if chave == "agent_fora" or not nao_conferido(chave, contagem, problemas):
+            resolver(estado, chave, agora)
+            salvar_estado(estado)
     salvar_estado(estado)
     log(
         f"ok: {len(problemas)} problema(s) · contagem={json.dumps(dados.get('contagem') or {})}"

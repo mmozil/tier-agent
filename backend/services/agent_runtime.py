@@ -102,6 +102,16 @@ async def build_rag_block(db: AsyncSession, agent_id: int, query: str) -> tuple[
         return "", []
 
 
+def _sinal_de_vida(agent_id: int | None) -> None:
+    """O agente decidiu NÃO responder (persona com [SILENCIO], LLM desligada de propósito): avisa a saúde
+    que está vivo, senão o vigia lê como IA calada. Nunca interfere no atendimento."""
+    try:
+        from services import saude as _saude
+
+        _saude.vivo(agent_id)
+    except Exception:  # noqa: BLE001
+        logger.debug("sinal de vida não registrado agent=%s", agent_id, exc_info=True)
+
 
 def build_contact_block(
     *, connector_kind: str, external_chat_id: str | None, sender_name: str | None
@@ -2063,6 +2073,7 @@ async def handle_inbound_message(
             "LLM do tenant desativada (todas off) — agente em silêncio tenant=%s agent=%s",
             agent.tenant_id, agent.id,
         )
+        _sinal_de_vida(agent.id)
         await _espelhar_no_crm(
             db, agent=agent, conv=conv, connector=connector, connector_kind=connector_kind,
             external_chat_id=external_chat_id, sender_name=sender_name, text_content=text_content,
@@ -2099,6 +2110,7 @@ async def handle_inbound_message(
             "agente em silêncio por regra da persona tenant=%s agent=%s conv=%s",
             agent.tenant_id, agent.id, conv.id,
         )
+        _sinal_de_vida(agent.id)
         await _espelhar_no_crm(
             db, agent=agent, conv=conv, connector=connector, connector_kind=connector_kind,
             external_chat_id=external_chat_id, sender_name=sender_name, text_content=text_content,
