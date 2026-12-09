@@ -1816,18 +1816,22 @@ export default function ConversasPage() {
 
   // Fixadas e favoritas da conversa aberta: carregam ao abrir e a cada 30 s (o pino que um colega põe aparece sozinho).
   const [marcadas, setMarcadas] = useState<Marcadas>(SEM_MARCAS);
+  // sobe a cada fixar/favoritar: a consulta de 30 s que saiu ANTES não sobrescreve o que acabou de mudar
+  const versaoMarcas = useRef(0);
   const idAberta = openConv?.id;
   useEffect(() => {
     setMarcadas(SEM_MARCAS);
     if (!idAberta) return;
     let vale = true;
-    const carregar = () =>
+    const carregar = () => {
+      const versao = versaoMarcas.current;
       api
         .get<Marcadas>(`/conversations/${idAberta}/marcadas`)
         .then(({ data }) => {
-          if (vale) setMarcadas(data || SEM_MARCAS);
+          if (vale && versao === versaoMarcas.current) setMarcadas(data || SEM_MARCAS);
         })
         .catch(() => {});
+    };
     carregar();
     const t = window.setInterval(carregar, 30_000);
     return () => {
@@ -1839,8 +1843,10 @@ export default function ConversasPage() {
   async function marcar(messageId: number, tipo: "fixar" | "favorita", sim: boolean) {
     const conv = openConv;
     if (!conv) return;
+    versaoMarcas.current += 1;
     try {
       const { data } = await api.post<Marcadas>(`/conversations/${conv.id}/mensagens/${messageId}/${tipo}`, { sim });
+      versaoMarcas.current += 1;
       if (abertaRef.current === conv.id) setMarcadas(data || SEM_MARCAS);
       toast.success(
         tipo === "fixar" ? (sim ? "Fixada no topo da conversa" : "Desafixada") : sim ? "Adicionada às favoritas" : "Tirada das favoritas",
@@ -1919,14 +1925,14 @@ export default function ConversasPage() {
     return msDesde(m.created_at) <= JANELA_APAGAR_MS;
   }
 
-  /** Espelho de `saiu_em_varias_partes`: documento ou áudio com texto, no QR, saem em duas mensagens, e
+  /** Espelho de `saiu_em_varias_partes`: vídeo, documento ou áudio com texto, no QR, saem em duas mensagens, e
    *  vários arquivos em várias — só guardamos a chave de uma, então «apagar» apagaria só um pedaço. */
   function saiuEmVariasPartes(m: Message) {
     const anexos = (m.attachments_json || []).filter((a) => a && a.kind !== "link");
     if (anexos.length > 1) return true;
     const t = (m.content || "").trim();
     const temTexto = !!t && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(t);
-    return anexos.length === 1 && temTexto && !["image", "video"].includes(anexos[0].kind || "");
+    return anexos.length === 1 && temTexto && anexos[0].kind !== "image"; // no QR só a foto leva legenda
   }
 
   async function apagarParaTodos(m: Message) {
@@ -1935,7 +1941,7 @@ export default function ConversasPage() {
     if (saiuEmVariasPartes(m)) {
       // explica antes de pedir confirmação: o servidor recusaria depois do «sim»
       toast.error(
-        "Esta mensagem chegou ao contato em mais de uma parte (arquivo e texto separados) e daqui só dá para apagar uma delas. Apague pelo celular do número, tocando em cada parte.",
+        "Esta mensagem pode ter chegado ao contato em mais de uma parte (arquivo e texto separados), e daqui só dá para apagar uma delas. Apague pelo celular do número, tocando em cada parte.",
         { duration: 7000 },
       );
       return;
@@ -1963,7 +1969,9 @@ export default function ConversasPage() {
   /** Encaminhar — o mesmo critério de `o_que_encaminhar`: texto de verdade ou arquivo que baixou. */
   function podeEncaminhar(m: Message) {
     if (!openConv || m.role === "note" || m.role === "ligacao" || m.apagada_em || editandoId === m.id) return false;
-    const texto = m.content && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(m.content.trim()) ? m.content.trim() : "";
+    const t = (m.content || "").trim();
+    // «[áudio não compreendido]» = transcrição do oficial que falhou: não é fala de ninguém
+    const texto = t && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(t) && t !== "[áudio não compreendido]" ? t : "";
     return !!texto || anexosParaBaixar(m).length > 0;
   }
 

@@ -68,6 +68,9 @@ def test_balao_que_saiu_em_partes_nao_apaga_pela_metade():
     doc_e_texto = _msg(content="Segue o contrato", attachments_json=[{"kind": "document", "url": "u"}])
     dois_arquivos = _msg(content="", attachments_json=[{"kind": "image", "url": "a"}, {"kind": "image", "url": "b"}])
     foto_com_legenda = _msg(content="Olha a foto", attachments_json=[{"kind": "image", "url": "a"}])
+    # no QR só a foto leva legenda: vídeo com texto também sai em duas mensagens
+    video_e_texto = _msg(content="Olha o vídeo", attachments_json=[{"kind": "video", "url": "v"}])
+    assert "mais de uma parte" in motivo_para_nao_apagar(video_e_texto, _user(), "whatsapp", AGORA)
     doc_sozinho = _msg(content="[document]", attachments_json=[{"kind": "document", "url": "u"}])
     assert "mais de uma parte" in motivo_para_nao_apagar(doc_e_texto, _user(), "whatsapp", AGORA)
     assert "mais de uma parte" in motivo_para_nao_apagar(dois_arquivos, _user(), "whatsapp", AGORA)

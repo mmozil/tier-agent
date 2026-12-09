@@ -301,7 +301,8 @@ def test_parte_que_saiu_fica_gravada_e_a_tela_nao_oferece_repetir(envio, monkeyp
     assert res["ok"] is False and res["parcial"] is True and "não encaminhe de novo" in res["erro"].lower()
     assert len(foram) == 1 and foram[0].attachments[0].name == "c.pdf"  # o documento chegou
     assert len(gravadas) == 1 and gravadas[0].content == "[document]" and gravadas[0].encaminhada is True
-    assert db.rollbacks == 0  # o que saiu fica no histórico
+    # o que saiu já teve commit; o rollback só limpa a sessão para o próximo destino
+    assert db.rollbacks == 1
 
 
 def test_se_nada_saiu_a_recusa_e_inteira_e_nada_fica_gravado(envio, monkeypatch):
@@ -313,3 +314,28 @@ def test_se_nada_saiu_a_recusa_e_inteira_e_nada_fica_gravado(envio, monkeypatch)
     (res,) = r["resultados"]
     assert res["ok"] is False and "parcial" not in res
     assert foram == [] and gravadas == [] and db.rollbacks == 1
+
+
+def test_audio_nao_compreendido_do_oficial_nao_vira_texto_encaminhado(envio):
+    """No oficial o áudio recebido não vira anexo: sobra só o marcador da transcrição que falhou."""
+    with pytest.raises(HTTPException) as e:
+        _rodar(
+            rotas.encaminhar_mensagem(
+                1, 50, rotas.EncaminharIn(para=[2]), user=_user(), db=_Db(_msg(role="user", content="[áudio não compreendido]"))
+            )
+        )
+    assert e.value.status_code == 422
+
+
+def test_enviada_mas_nao_gravada_nao_oferece_repetir(envio, monkeypatch):
+    saidas, _gravadas, _ = envio
+
+    async def _quebra(*_a, **_k):
+        raise RuntimeError("banco caiu")
+
+    monkeypatch.setattr(rotas, "_gravar_resposta", _quebra)
+    r = _rodar(rotas.encaminhar_mensagem(1, 50, rotas.EncaminharIn(para=[2]), user=_user(), db=_Db(_msg())))
+    (res,) = r["resultados"]
+    assert len(saidas[2]) == 1  # chegou ao contato
+    assert res["ok"] is False and res["parcial"] is True and "não encaminhe de novo" in res["erro"].lower()
+

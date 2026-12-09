@@ -38,7 +38,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
-_PLACEHOLDER = ("[image]", "[audio]", "[video]", "[document]", "[sticker]", "[file]")
+# «[áudio não compreendido]» é o que fica quando a transcrição do áudio do OFICIAL falha — não é fala de ninguém
+_PLACEHOLDER = ("[image]", "[audio]", "[video]", "[document]", "[sticker]", "[file]", "[áudio não compreendido]")
 MAX_DESTINOS = 5  # o WhatsApp também limita; mais que isso vira disparo, que tem caminho próprio
 
 
@@ -207,12 +208,26 @@ async def _encaminhar_para(db: AsyncSession, user: CurrentUser, destino_id: int,
     except HTTPException as e:
         if not saiu and not estado["texto_saiu"]:
             raise  # nada chegou à família: a recusa é inteira e dá para tentar de novo
-        await _gravar()
+        await _gravar_sem_perder(_gravar)
         raise EncaminhamentoParcial(
             f"Saiu só uma parte; o resto falhou ({e.detail}). Não encaminhe de novo para não duplicar."
         ) from e
-    await _gravar()
+    await _gravar_sem_perder(_gravar)
     return conv
+
+
+async def _gravar_sem_perder(gravar) -> None:
+    """Grava o que JÁ saiu. Se a gravação falha, a mensagem chegou mesmo assim: a recusa não pode virar
+    «tente de novo» (duplicaria para o contato). Revisão de 09/12."""
+    try:
+        await gravar()
+    except EncaminhamentoParcial:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.exception("encaminhar: enviado mas não gravado")
+        raise EncaminhamentoParcial(
+            "Foi enviada, mas não ficou registrada nesta conversa. Não encaminhe de novo para não duplicar."
+        ) from e
 
 
 @router.post("/{conversation_id}/mensagens/{message_id}/encaminhar", response_model=dict)
@@ -243,7 +258,9 @@ async def encaminhar_mensagem(
             conv = await _encaminhar_para(db, user, destino, texto, anexos)
             resultados.append({"conversa": destino, "ok": True, "nome": conv.contact_name})
         except EncaminhamentoParcial as e:
-            # o que saiu já está gravado (commit feito): nada de rollback, e a tela não oferece repetir
+            # algo já chegou ao contato: a tela não oferece repetir. O rollback só desfaz o que não gravou
+            # (o que gravou já teve commit) e deixa a sessão limpa para o próximo destino.
+            await db.rollback()
             resultados.append({"conversa": destino, "ok": False, "parcial": True, "erro": e.detalhe})
         except HTTPException as e:
             await db.rollback()

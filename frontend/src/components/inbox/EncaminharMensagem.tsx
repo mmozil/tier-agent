@@ -104,7 +104,7 @@ export default function EncaminharMensagem({
   const cheio = escolhidas.length >= MAX_DESTINOS;
 
   function alternar(c: DestinoDeEncaminhar) {
-    if (enviando) return;
+    if (enviando || erros[c.id]?.parcial) return; // já chegou em parte: marcar de novo duplicaria
     if (escolhidaIds.has(c.id)) {
       setEscolhidas((l) => l.filter((x) => x.id !== c.id));
       return;
@@ -211,14 +211,15 @@ export default function EncaminharMensagem({
           ) : (
             lista.map((c) => {
               const marcada = escolhidaIds.has(c.id);
-              const travada = !marcada && cheio;
+              const emParte = !!erros[c.id]?.parcial;
+              const travada = (!marcada && cheio) || emParte;
               return (
                 <button
                   key={c.id}
                   type="button"
                   onClick={() => alternar(c)}
                   disabled={travada || enviando}
-                  title={travada ? `Até ${MAX_DESTINOS} conversas por vez` : undefined}
+                  title={emParte ? "Parte já chegou ao contato: encaminhar de novo repetiria essa parte" : travada ? `Até ${MAX_DESTINOS} conversas por vez` : undefined}
                   className={`w-full px-4 py-2 flex items-start gap-3 text-left ${FC.hover} disabled:opacity-40 disabled:cursor-not-allowed`}
                 >
                   <span

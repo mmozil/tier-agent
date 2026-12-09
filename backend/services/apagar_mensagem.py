@@ -22,15 +22,17 @@ _PLACEHOLDER = ("[image]", "[audio]", "[video]", "[document]", "[sticker]", "[fi
 def saiu_em_varias_partes(msg) -> bool:
     """O balão do painel virou mais de uma mensagem no WhatsApp? Só guardamos a chave de UMA delas.
 
-    No QR só a FOTO e o vídeo levam legenda; documento e áudio com texto saem em duas mensagens, e o
-    encaminhamento de vários arquivos sai em várias. Apagar «para todos» aí apagaria só um pedaço e o
+    No QR só a FOTO leva legenda (`anexo_oficial.legenda_vai_junto`); vídeo, documento e áudio com texto
+    saem em duas mensagens, e o encaminhamento de vários arquivos sai em várias. Documento com legenda
+    mandado pelo CELULAR é uma mensagem só, mas daqui não dá para distinguir — por isso a recusa diz
+    «pode ter chegado» (recusar é o lado seguro: apagar pela metade diria «apagada» sem ser). Apagar «para todos» aí apagaria só um pedaço e o
     painel diria que apagou tudo (revisão de 09/12)."""
     anexos = [a for a in (getattr(msg, "attachments_json", None) or []) if isinstance(a, dict) and a.get("kind") != "link"]
     if len(anexos) > 1:
         return True
     texto = (getattr(msg, "content", None) or "").strip()
     tem_texto = bool(texto) and texto.lower() not in _PLACEHOLDER
-    return bool(anexos) and tem_texto and anexos[0].get("kind") not in ("image", "video")
+    return bool(anexos) and tem_texto and anexos[0].get("kind") != "image"
 
 
 def motivo_para_nao_apagar(msg, user, canal: str | None, agora: datetime | None = None) -> str | None:
@@ -53,8 +55,8 @@ def motivo_para_nao_apagar(msg, user, canal: str | None, agora: datetime | None 
         return "O WhatsApp só deixa apagar para todos até 2 dias depois do envio"
     if saiu_em_varias_partes(msg):
         return (
-            "Esta mensagem chegou ao contato em mais de uma parte (arquivo e texto separados) e daqui só dá "
-            "para apagar uma delas. Apague pelo celular do número, tocando em cada parte."
+            "Esta mensagem pode ter chegado ao contato em mais de uma parte (arquivo e texto separados), e daqui "
+            "só dá para apagar uma delas. Apague pelo celular do número, tocando em cada parte."
         )
     return None
 
