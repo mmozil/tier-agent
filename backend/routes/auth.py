@@ -170,6 +170,11 @@ async def login(
         or not pwd_ctx.verify(payload.password, member.password_hash)
     ):
         raise HTTPException(401, "Credenciais inválidas")
+    return _entrar_como_membro(response, member, tier_session)
+
+
+def _entrar_como_membro(response: Response, member: TaMember, tier_session: str | None) -> AuthOut:
+    """Sessão de membro (atendente/admin) — a mesma para senha e para Google."""
     token = create_token(
         subject=str(member.tenant_id),
         extra_claims={
@@ -241,6 +246,21 @@ async def google_login(
 
     tenant = await _find_tenant(db, email)
     if not tenant:
+        # 09/12/2026 — o e-mail pode ser de um MEMBRO (ex.: o dono entrando pelo Google com
+        # marcelo@tier.finance, que é membro da Out Group e troca de conta pelo seletor).
+        # Antes o Google criava uma conta trial nova com esse e-mail, e dali em diante o
+        # login por senha também caía nela (dono vem antes de membro): a pessoa sumia da
+        # própria equipe sem erro nenhum. O Google já provou o e-mail, então membro ativo
+        # entra como membro; membro desligado ou só convidado NÃO ganha conta nova.
+        member = await _find_member(db, email.strip().lower())
+        if member is not None:
+            if member.status != "active":
+                raise HTTPException(
+                    403,
+                    "Seu acesso a esta conta está desligado ou ainda não foi ativado. "
+                    "O que fazer: peça ao administrador da conta para reativar você.",
+                )
+            return _entrar_como_membro(response, member, tier_session)
         # Auto-cria tenant no primeiro login Google
         tenant = TaTenant(
             nome=nome_pessoa,  # usa nome pessoa como label de tenant por padrão
