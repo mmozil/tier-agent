@@ -24,10 +24,15 @@ export function BarraDeReacao({
   onReagir: (emoji: string) => Promise<void> | void;
 }) {
   const [enviando, setEnviando] = useState(false);
+  // 09/12/2026 — a barra fica ACIMA do balão (antes entrava 12 px nele e cobria o texto).
+  // O `pb-1.5` transparente é a ponte: o mouse sai do balão e chega na barra sem perder o hover.
   return (
     <div
-      className={`absolute -top-3 ${lado === "direita" ? "right-2" : "left-2"} z-10 flex items-center gap-0.5 rounded-full border ${FC.hair} bg-white dark:bg-[#16191f] px-1 py-0.5 shadow-[0_2px_8px_rgba(0,0,0,0.08)] opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto`}
+      className={`absolute bottom-full pb-1.5 ${lado === "direita" ? "right-2" : "left-2"} z-10 opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto`}
     >
+      <div
+        className={`flex items-center gap-0.5 rounded-full border ${FC.hair} bg-white dark:bg-[#16191f] px-1 py-0.5 shadow-[0_2px_8px_rgba(0,0,0,0.08)]`}
+      >
       {EMOJIS_DE_REACAO.map((e) => (
         <button
           key={e}
@@ -50,6 +55,7 @@ export function BarraDeReacao({
           {e}
         </button>
       ))}
+      </div>
     </div>
   );
 }
@@ -69,7 +75,8 @@ export function ChipsDeReacao({ reacoes, lado }: { reacoes: Reacoes; lado: "esqu
   ].filter(Boolean) as { emoji: string; quem: string }[];
   if (!itens.length) return null;
   return (
-    <div className={`-mt-2 flex gap-1 ${lado === "direita" ? "justify-end pr-2" : "justify-start pl-2"}`}>
+    // `relative z-[1]`: o balão é `relative`, e sem isto ele era pintado POR CIMA da reação (09/12/2026).
+    <div className={`relative z-[1] -mt-2 flex gap-1 ${lado === "direita" ? "justify-end pr-2" : "justify-start pl-2"}`}>
       {itens.map((i) => (
         <span
           key={i.quem}
