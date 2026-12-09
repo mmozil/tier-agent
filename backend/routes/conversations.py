@@ -1484,21 +1484,34 @@ async def _citacao_para_envio(
     alvo = await db.get(TaMessageLog, message_id)
     if not alvo or alvo.conversation_id != conv.id:
         raise HTTPException(404, "A mensagem citada não está nesta conversa. Feche a citação e envie de novo.")
-    if alvo.role == "note" or not alvo.wa_message_id:
+    wa_id = alvo.wa_message_id
+    from_me = bool(alvo.wa_from_me)
+    # No oficial a mensagem NOSSA (painel e IA) não guarda a chave: ela vem do status de entrega
+    # (09/12/2026) — é assim que dá para corrigir uma resposta errada citando-a, já que a Meta não edita.
+    if not wa_id and alvo.role in ("agent", "assistant") and conn.kind == "whatsapp_cloud":
+        from services import entrega_whatsapp
+
+        try:
+            wa_id = await entrega_whatsapp.wamid_da_nossa(db, conv, alvo)
+        except Exception:  # noqa: BLE001 — sem chave, cai na recusa abaixo
+            logger.warning("chave da mensagem nossa nao achada msg=%s", alvo.id, exc_info=True)
+            wa_id = None
+        from_me = True
+    if alvo.role == "note" or not wa_id:
         raise HTTPException(
             422,
             "Esta mensagem não pode ser citada: o WhatsApp não guardou a identificação dela "
-            "(é antiga ou foi enviada pela IA). Feche a citação e envie sem citar.",
+            "(é antiga ou não chegou à pessoa). Feche a citação e envie sem citar.",
         )
     trecho = trecho_do_balao(alvo.content, alvo.attachments_json)
     para_o_canal = {
-        "id": alvo.wa_message_id,
+        "id": wa_id,
         "remote_jid": alvo.wa_remote_jid or conv.external_id,
-        "from_me": bool(alvo.wa_from_me),
+        "from_me": from_me,
         "texto": trecho,
     }
     gravado = {
-        "wa_id": alvo.wa_message_id, "texto": trecho or None, "message_id": alvo.id,
+        "wa_id": wa_id, "texto": trecho or None, "message_id": alvo.id,
         "role": alvo.role, "member_id": alvo.member_id,
     }
     return para_o_canal, {k: v for k, v in gravado.items() if v is not None}

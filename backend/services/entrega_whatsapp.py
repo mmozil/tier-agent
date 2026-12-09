@@ -109,6 +109,69 @@ def casar(
     return saida
 
 
+def wamid_por_mensagem(
+    mensagens: list[tuple[int, datetime | None, str | None]],
+    statuses: list[tuple[str, datetime | None, int, int | None, str | None]],
+) -> dict[int, str]:
+    """Regra pura, o mesmo casamento do `casar`: {id_da_mensagem: wamid do 1º balão dela}.
+
+    Responder citando uma mensagem NOSSA no oficial (09/12/2026) — a mensagem não guarda o wamid,
+    então ele vem daqui. Status `failed` fica de fora: a família nunca recebeu aquele balão, e citar
+    o que ela não tem não faz sentido. Resposta em vários balões = cita o primeiro."""
+    por_wamid = {w: mid for mid, _, w in mensagens if w}
+    sem_wamid = [(mid, t) for mid, t, w in mensagens if not w and t]
+    achados: dict[int, tuple[datetime, str]] = {}
+    for wamid, quando, ordem, _codigo, _erro in statuses:
+        mid = por_wamid.get(wamid)
+        if mid is None and quando and sem_wamid:
+            perto_id, perto_t = min(sem_wamid, key=lambda x: abs((x[1] - quando).total_seconds()))
+            if abs((perto_t - quando).total_seconds()) <= FOLGA.total_seconds():
+                mid = perto_id
+        if mid is None or int(ordem) == 9 or not wamid:
+            continue
+        atual = achados.get(mid)
+        chave = quando or datetime.max
+        if atual is None or chave < atual[0]:
+            achados[mid] = (chave, wamid)
+    return {mid: w for mid, (_, w) in achados.items()}
+
+
+async def wamid_da_nossa(db, conv, mensagem) -> str | None:
+    """O wamid de UMA mensagem nossa desta conversa no oficial, pelo status de entrega. None = não achou."""
+    from models import TaMessageLog
+    from models import TaWaEnvioStatus as S
+
+    t = getattr(mensagem, "created_at", None)
+    if getattr(conv, "connector_kind", None) != "whatsapp_cloud" or not t:
+        return None
+    # As vizinhas entram no casamento: o status vai para a mensagem MAIS PERTO, não para a pedida.
+    vizinhas = (
+        await db.execute(
+            select(TaMessageLog.id, TaMessageLog.created_at, TaMessageLog.wa_message_id).where(
+                TaMessageLog.conversation_id == conv.id,
+                TaMessageLog.role.in_(("agent", "assistant")),
+                TaMessageLog.created_at >= t - 2 * FOLGA,
+                TaMessageLog.created_at <= t + 2 * FOLGA,
+            )
+        )
+    ).all()
+    nossas = [(r[0], r[1], r[2]) for r in vizinhas]
+    if not any(mid == mensagem.id for mid, _, _ in nossas):
+        nossas.append((mensagem.id, t, getattr(mensagem, "wa_message_id", None)))
+    quem = [S.conversation_id == conv.id]
+    final = _final(conv.external_id)
+    if final and getattr(conv, "connector_id", None):
+        quem.append((S.connector_id == conv.connector_id) & S.destino.like(f"%{final}"))
+    rows = (
+        await db.execute(
+            select(S.wamid, S.criado_em, S.ordem, S.erro_codigo, S.erro)
+            .where(or_(*quem), S.criado_em >= t - FOLGA, S.criado_em <= t + FOLGA)
+            .order_by(S.criado_em)
+        )
+    ).all()
+    return wamid_por_mensagem(nossas, [(r[0], r[1], r[2], r[3], r[4]) for r in rows]).get(mensagem.id)
+
+
 def _final(telefone: str | None) -> str | None:
     digitos = re.sub(r"\D", "", telefone or "")
     return digitos[-8:] if len(digitos) >= 8 else None

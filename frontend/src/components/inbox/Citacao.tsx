@@ -21,11 +21,18 @@ export type Citacao = {
 /** Canais em que o WhatsApp monta o quote: QR (Engine) e oficial (Meta). */
 const CANAIS_QUE_CITAM = new Set(["whatsapp", "whatsapp_cloud"]);
 
+/** Tiques que provam que a Meta devolveu a chave do balão (falhou = a pessoa não recebeu). */
+const ENTREGA_COM_CHAVE = new Set(["enviada", "entregue", "lida"]);
+
 export function podeCitar(
-  m: { role: string; wa_message_id?: string | null },
+  m: { role: string; wa_message_id?: string | null; entrega?: string | null },
   canal: string | null | undefined,
 ): boolean {
-  return CANAIS_QUE_CITAM.has(canal || "") && !!m.wa_message_id && m.role !== "note" && m.role !== "ligacao";
+  if (!CANAIS_QUE_CITAM.has(canal || "") || m.role === "note" || m.role === "ligacao") return false;
+  if (m.wa_message_id) return true;
+  // No oficial a mensagem nossa não guarda a chave: o servidor acha pelo status de entrega
+  // (09/12/2026). É o jeito de corrigir uma resposta errada, já que a Meta não deixa editar.
+  return canal === "whatsapp_cloud" && (m.role === "agent" || m.role === "assistant") && ENTREGA_COM_CHAVE.has(m.entrega || "");
 }
 
 /** Quem disse a mensagem citada — o mesmo rótulo do rodapé do balão. */

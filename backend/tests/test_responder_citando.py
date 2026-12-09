@@ -224,3 +224,77 @@ def test_canal_que_nao_cita_recusa():
 def test_nota_interna_nao_se_cita():
     with pytest.raises(HTTPException):
         _rodar(conversations._citacao_para_envio(_Db(_msg(role="note")), _conv(), SimpleNamespace(kind="whatsapp"), 77))
+
+
+# ─── oficial: a mensagem NOSSA ganha a chave pelo status de entrega (09/12/2026) ───
+
+
+def test_oficial_cita_a_nossa_pela_chave_do_status(monkeypatch):
+    from services import entrega_whatsapp
+
+    async def _achou(_db, _conv, alvo):
+        assert alvo.id == 77
+        return "wamid.NOSSA"
+
+    monkeypatch.setattr(entrega_whatsapp, "wamid_da_nossa", _achou)
+    alvo = _msg(role="agent", content="Visita às 9h", wa_message_id=None, wa_remote_jid=None, member_id=5)
+    canal, gravado = _rodar(
+        conversations._citacao_para_envio(_Db(alvo), _conv(), SimpleNamespace(kind="whatsapp_cloud"), 77)
+    )
+    assert canal["id"] == "wamid.NOSSA" and canal["from_me"] is True
+    assert gravado["wa_id"] == "wamid.NOSSA" and gravado["role"] == "agent" and gravado["member_id"] == 5
+
+
+def test_oficial_sem_status_explica(monkeypatch):
+    from services import entrega_whatsapp
+
+    async def _nada(*_a):
+        return None
+
+    monkeypatch.setattr(entrega_whatsapp, "wamid_da_nossa", _nada)
+    alvo = _msg(role="assistant", wa_message_id=None)
+    with pytest.raises(HTTPException) as e:
+        _rodar(conversations._citacao_para_envio(_Db(alvo), _conv(), SimpleNamespace(kind="whatsapp_cloud"), 77))
+    assert e.value.status_code == 422 and "sem citar" in e.value.detail
+
+
+def test_qr_nao_procura_chave_no_status(monkeypatch):
+    from services import entrega_whatsapp
+
+    async def _nao_devia(*_a):
+        raise AssertionError("no QR a chave vem da própria mensagem")
+
+    monkeypatch.setattr(entrega_whatsapp, "wamid_da_nossa", _nao_devia)
+    with pytest.raises(HTTPException):
+        _rodar(
+            conversations._citacao_para_envio(
+                _Db(_msg(role="agent", wa_message_id=None)), _conv(), SimpleNamespace(kind="whatsapp"), 77
+            )
+        )
+
+
+def test_wamid_por_mensagem_casa_como_os_tiques():
+    from datetime import datetime, timedelta
+
+    from services.entrega_whatsapp import wamid_por_mensagem
+
+    t = datetime(2026, 12, 9, 15, 0, 0)
+    nossas = [(1, t, None), (2, t + timedelta(seconds=90), None)]
+    statuses = [
+        ("w1a", t + timedelta(seconds=2), 3, None, None),  # 1º balão da mensagem 1
+        ("w1b", t + timedelta(seconds=4), 3, None, None),  # 2º balão da mensagem 1
+        ("w2", t + timedelta(seconds=91), 2, None, None),  # o vizinho fica com a 2
+        ("w9", t + timedelta(minutes=10), 3, None, None),  # longe demais: de ninguém
+    ]
+    assert wamid_por_mensagem(nossas, statuses) == {1: "w1a", 2: "w2"}
+
+
+def test_wamid_por_mensagem_ignora_o_que_falhou():
+    from datetime import datetime, timedelta
+
+    from services.entrega_whatsapp import wamid_por_mensagem
+
+    t = datetime(2026, 12, 9, 15, 0, 0)
+    assert wamid_por_mensagem([(1, t, None)], [("wf", t + timedelta(seconds=1), 9, 131047, "x")]) == {}
+    # a chave já gravada na mensagem vence o casamento por hora
+    assert wamid_por_mensagem([(1, t, "wx")], [("wx", t + timedelta(minutes=30), 2, None, None)]) == {1: "wx"}
