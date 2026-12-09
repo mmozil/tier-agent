@@ -61,3 +61,15 @@ def test_ja_apagada_nao_apaga_de_novo():
 def test_registro_de_quem_apagou():
     assert quem_apagou(_user(), AGORA) == {"member_id": 7, "nome": "Karol", "em": AGORA.isoformat()}
     assert quem_apagou(_user(member_id=None, role="owner", nome=None), AGORA)["nome"] == "Dono da conta"
+
+
+def test_balao_que_saiu_em_partes_nao_apaga_pela_metade():
+    """Documento + texto no QR saem em duas mensagens e só guardamos a chave de uma (revisão de 09/12)."""
+    doc_e_texto = _msg(content="Segue o contrato", attachments_json=[{"kind": "document", "url": "u"}])
+    dois_arquivos = _msg(content="", attachments_json=[{"kind": "image", "url": "a"}, {"kind": "image", "url": "b"}])
+    foto_com_legenda = _msg(content="Olha a foto", attachments_json=[{"kind": "image", "url": "a"}])
+    doc_sozinho = _msg(content="[document]", attachments_json=[{"kind": "document", "url": "u"}])
+    assert "mais de uma parte" in motivo_para_nao_apagar(doc_e_texto, _user(), "whatsapp", AGORA)
+    assert "mais de uma parte" in motivo_para_nao_apagar(dois_arquivos, _user(), "whatsapp", AGORA)
+    assert motivo_para_nao_apagar(foto_com_legenda, _user(), "whatsapp", AGORA) is None  # a legenda vai junto
+    assert motivo_para_nao_apagar(doc_sozinho, _user(), "whatsapp", AGORA) is None

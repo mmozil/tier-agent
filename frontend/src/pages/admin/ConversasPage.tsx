@@ -952,7 +952,8 @@ export default function ConversasPage() {
   const [menuMsg, setMenuMsg] = useState<{ m: Message; x: number; y: number; selecao: string; emojis?: boolean } | null>(null);
   const fecharMenuMsg = useCallback(() => setMenuMsg(null), []);
   // 09/12/2026 — «Encaminhar» (o modal) e a confirmação do «Apagar para todos».
-  const [encaminhando, setEncaminhando] = useState<Message | null>(null);
+  // guarda a conversa de ORIGEM: trocar de conversa com a janela aberta não pode encaminhar «da outra»
+  const [encaminhando, setEncaminhando] = useState<{ m: Message; convId: number } | null>(null);
   const fecharEncaminhar = useCallback(() => setEncaminhando(null), []);
   const [confirmar, janelaConfirmar] = useConfirmar();
   // 02/12/2026 (o Augusto, «igual ao WhatsApp»): marcar várias como lidas — todas da lista, ou as escolhidas.
@@ -1569,6 +1570,7 @@ export default function ConversasPage() {
     setNoteMode(false);
     setMentions([]);
     setCitando(null);
+    setEncaminhando(null);
     setMenuMsg(null);
     setLoadingMsgs(true);
     setMsgs([]);
@@ -1917,9 +1919,27 @@ export default function ConversasPage() {
     return msDesde(m.created_at) <= JANELA_APAGAR_MS;
   }
 
+  /** Espelho de `saiu_em_varias_partes`: documento ou áudio com texto, no QR, saem em duas mensagens, e
+   *  vários arquivos em várias — só guardamos a chave de uma, então «apagar» apagaria só um pedaço. */
+  function saiuEmVariasPartes(m: Message) {
+    const anexos = (m.attachments_json || []).filter((a) => a && a.kind !== "link");
+    if (anexos.length > 1) return true;
+    const t = (m.content || "").trim();
+    const temTexto = !!t && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(t);
+    return anexos.length === 1 && temTexto && !["image", "video"].includes(anexos[0].kind || "");
+  }
+
   async function apagarParaTodos(m: Message) {
     const conv = openConv;
     if (!conv) return;
+    if (saiuEmVariasPartes(m)) {
+      // explica antes de pedir confirmação: o servidor recusaria depois do «sim»
+      toast.error(
+        "Esta mensagem chegou ao contato em mais de uma parte (arquivo e texto separados) e daqui só dá para apagar uma delas. Apague pelo celular do número, tocando em cada parte.",
+        { duration: 7000 },
+      );
+      return;
+    }
     const sim = await confirmar({
       titulo: "Apagar para todos?",
       texto: "O contato passa a ver «Esta mensagem foi apagada». Aqui no painel a equipe continua vendo o que foi escrito, com quem apagou e quando.",
@@ -1929,7 +1949,10 @@ export default function ConversasPage() {
     if (!sim) return;
     try {
       const { data } = await api.post<Message>(`/conversations/${conv.id}/mensagens/${m.id}/apagar`);
+      if (abertaRef.current !== conv.id) return; // trocou de conversa no meio: não mexe na outra
       setMsgs((prev) => prev.map((x) => (x.id === m.id ? { ...x, ...data } : x)));
+      // a resposta citando traria de volta o texto que acabou de ser apagado
+      setCitando((c) => (c?.id === m.id ? null : c));
       toast.success("Apagada para todos");
     } catch (e: any) {
       const d = e?.response?.data?.detail;
@@ -1959,12 +1982,10 @@ export default function ConversasPage() {
     return (data || []).filter((c) => ehWhatsApp(c) && c.id !== openConv?.id).map(destinoDe);
   }
 
-  async function encaminharPara(m: Message, ids: number[]): Promise<ResultadoDeEncaminhar[]> {
-    const conv = openConv;
-    if (!conv) return [];
+  async function encaminharPara(m: Message, convId: number, ids: number[]): Promise<ResultadoDeEncaminhar[]> {
     try {
       const { data } = await api.post<{ resultados: ResultadoDeEncaminhar[] }>(
-        `/conversations/${conv.id}/mensagens/${m.id}/encaminhar`,
+        `/conversations/${convId}/mensagens/${m.id}/encaminhar`,
         { para: ids },
       );
       const ok = (data.resultados || []).filter((r) => r.ok);
@@ -1986,7 +2007,8 @@ export default function ConversasPage() {
       acoes.push({ chave: "responder", icone: Reply, rotulo: "Responder", fazer: () => citar(m) });
     }
     if (podeEncaminhar(m)) {
-      acoes.push({ chave: "encaminhar", icone: Forward, rotulo: "Encaminhar", fazer: () => setEncaminhando(m) });
+      const origem = openConv?.id;
+      if (origem) acoes.push({ chave: "encaminhar", icone: Forward, rotulo: "Encaminhar", fazer: () => setEncaminhando({ m, convId: origem }) });
     }
     if (selecao || texto) {
       acoes.push({
@@ -3381,7 +3403,10 @@ export default function ConversasPage() {
                                 <Ban className="w-3 h-3" /> Apagada para todos · só a equipe vê
                               </div>
                             ) : m.encaminhada ? (
-                              <div className={`flex items-center gap-1 mb-0.5 text-[11px] italic ${marcaCls}`}>
+                              <div
+                                className={`flex items-center gap-1 mb-0.5 text-[11px] italic ${marcaCls}`}
+                                title={openConv?.connector_kind === "whatsapp_cloud" ? "No número oficial o contato não vê a marca «Encaminhada»: para ele, chega como mensagem nova." : undefined}
+                              >
                                 <Forward className="w-3 h-3" /> Encaminhada
                               </div>
                             ) : null}
@@ -3498,19 +3523,23 @@ export default function ConversasPage() {
               document.body,
             )}
 
-            {encaminhando && openConv && (
+            {encaminhando && openConv && encaminhando.convId === openConv.id && (
               <EncaminharMensagem
                 trecho={(() => {
-                  const n = anexosParaBaixar(encaminhando).length;
+                  const m = encaminhando.m;
+                  const anexos = anexosParaBaixar(m);
+                  const n = anexos.length;
                   const arquivos = n === 1 ? "1 arquivo" : `${n} arquivos`;
-                  const t = trechoDoBalao(encaminhando.content, encaminhando.attachments_json);
-                  const temTexto = !!encaminhando.content && !/^\[[a-z_]+\]$/i.test(encaminhando.content.trim());
+                  // áudio vai sem o texto: o texto dele é a transcrição da máquina, não algo que alguém escreveu
+                  if (anexos.some(({ a }) => a.kind === "audio")) return n === 1 ? "Áudio" : arquivos;
+                  const t = trechoDoBalao(m.content, m.attachments_json);
+                  const temTexto = !!m.content && !/^\[[a-z_]+\]$/i.test(m.content.trim());
                   return temTexto && n ? `${t} · ${arquivos}` : t || arquivos;
                 })()}
                 recentes={todas.filter((c) => ehWhatsApp(c) && c.id !== openConv.id).slice(0, 40).map(destinoDe)}
                 buscar={buscarDestinos}
                 onFechar={fecharEncaminhar}
-                onEnviar={(ids) => encaminharPara(encaminhando, ids)}
+                onEnviar={(ids) => encaminharPara(encaminhando.m, encaminhando.convId, ids)}
               />
             )}
             {janelaConfirmar}

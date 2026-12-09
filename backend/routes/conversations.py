@@ -1488,6 +1488,9 @@ async def _citacao_para_envio(
     alvo = await db.get(TaMessageLog, message_id)
     if not alvo or alvo.conversation_id != conv.id:
         raise HTTPException(404, "A mensagem citada não está nesta conversa. Feche a citação e envie de novo.")
+    if getattr(alvo, "apagada_em", None):
+        # citar traria de volta, no balão do contato, o texto que acabou de ser apagado
+        raise HTTPException(422, "A mensagem citada foi apagada para todos. Feche a citação e envie de novo.")
     wa_id = alvo.wa_message_id
     from_me = bool(alvo.wa_from_me)
     # No oficial a mensagem NOSSA (painel e IA) não guarda a chave: ela vem do status de entrega
@@ -1874,6 +1877,8 @@ async def reagir_mensagem(
         raise HTTPException(422, "Reação só existe no WhatsApp")
     if msg.role in ("note", "ligacao"):
         raise HTTPException(422, "Nota interna e ligação não recebem reação")
+    if getattr(msg, "apagada_em", None):
+        raise HTTPException(422, "Esta mensagem foi apagada para todos")
     emoji = (body.emoji or "").strip()[:8]
     if conn.kind == "whatsapp_cloud":
         wa_id = msg.wa_message_id
@@ -1919,7 +1924,7 @@ async def reagir_mensagem(
         # A reação tem wamid próprio: o status dela não pode virar o tique (nem a chave) de outra mensagem.
         try:
             wamid_reacao = (((resposta or {}).get("messages") or [{}])[0] or {}).get("id")
-            await entrega_whatsapp.fora_do_casamento(db, wamid_reacao, user.tenant_id)
+            await entrega_whatsapp.fora_do_casamento(db, wamid_reacao, user.tenant_id, conn.id)
         except Exception:  # noqa: BLE001 — a reação já foi; isto só protege os tiques
             logger.warning("wamid da reação não separado conv=%s msg=%s", conv.id, msg.id, exc_info=True)
     else:
@@ -2052,7 +2057,9 @@ async def baixar_anexo(
             async for bloco in r.aiter_bytes():
                 total += len(bloco)
                 if total > _LIMITE_DOWNLOAD:
-                    break
+                    # Interromper, não encerrar: um `break` fecharia o arquivo como se estivesse
+                    # completo, e a pessoa abriria um PDF cortado sem saber (revisão de 09/12).
+                    raise RuntimeError("anexo passou do teto de download sem avisar o tamanho")
                 yield bloco
         finally:
             await _fechar()
@@ -2061,7 +2068,8 @@ async def baixar_anexo(
 
     nome = nome_para_baixar(a, msg.id, indice)
     cabecalhos = {"Content-Disposition": _content_disposition(nome), "Cache-Control": "private, no-store"}
-    if tamanho:
+    if tamanho and not r.headers.get("content-encoding"):
+        # comprimido, o httpx entrega já descomprimido: o tamanho do armazenamento não é o que sai
         cabecalhos["Content-Length"] = str(tamanho)
     # O BackgroundTask fecha a conexão mesmo se quem baixa desistir antes do primeiro bloco.
     return StreamingResponse(_blocos(), media_type=tipo, headers=cabecalhos, background=BackgroundTask(_fechar))
@@ -2083,6 +2091,8 @@ def motivo_para_nao_editar(msg: TaMessageLog, member_id: int | None, agora: date
     WhatsApp (as de 21/10/2026 em diante) e dentro do prazo. Mensagem da IA e a do
     celular não têm dono no painel — editar o texto de outra pessoa trocaria o que
     ela disse sem ela saber."""
+    if getattr(msg, "apagada_em", None):
+        return "Esta mensagem foi apagada para todos"
     if msg.role != "agent" or not msg.wa_message_id or not msg.wa_from_me:
         return "Só dá para editar mensagem enviada pelo painel"
     if not member_id or msg.member_id != member_id:

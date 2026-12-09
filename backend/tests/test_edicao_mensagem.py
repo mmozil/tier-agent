@@ -103,3 +103,7 @@ def test_texto_do_messages_update_nos_dois_formatos():
 def test_atualizacao_de_status_nao_e_edicao():
     assert _texto_editado(None) is None
     assert _texto_editado({"imageMessage": {"caption": "legenda"}}) is None
+
+
+def test_mensagem_apagada_nao_se_edita():
+    assert "apagada" in motivo_para_nao_editar(_msg(apagada_em=AGORA), 7, AGORA)

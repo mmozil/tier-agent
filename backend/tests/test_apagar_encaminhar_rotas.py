@@ -261,3 +261,55 @@ def test_no_oficial_com_janela_fechada_nao_sai_e_explica(envio):
     assert r["resultados"][0]["ok"] is False and "24 h" in r["resultados"][0]["erro"]
     assert r["resultados"][1]["ok"] is True  # o QR não tem janela
     assert 3 not in saidas and len(gravadas) == 1
+
+
+def test_audio_vai_sem_a_transcricao():
+    """O texto do áudio é a transcrição da máquina: encaminhar não pode mandá-lo como se fosse digitado."""
+    m = _msg(content="oi eu queria saber da matricula", attachments_json=[{"kind": "audio", "url": "https://r2/a.ogg"}])
+    texto, anexos = rotas.o_que_encaminhar(m)
+    assert texto == "" and [a["kind"] for a in anexos] == ["audio"]
+
+
+def test_documento_sem_nome_ganha_o_nome_do_baixar():
+    m = _msg(attachments_json=[{"kind": "document", "url": "https://r2/x.pdf", "mime": "application/pdf"}])
+    _texto, (doc,) = rotas.o_que_encaminhar(m)
+    assert doc["name"] == "documento-50.pdf"
+
+
+def _impl_que_falha_na(vez: int, saidas: list):
+    class _Impl:
+        n = 0
+
+        async def send(self, _cfg, out):
+            _Impl.n += 1
+            if _Impl.n == vez:
+                raise RuntimeError("caiu no meio")
+            saidas.append(out)
+            return {"waMessageId": f"W{_Impl.n}"}
+
+    return _Impl()
+
+
+def test_parte_que_saiu_fica_gravada_e_a_tela_nao_oferece_repetir(envio, monkeypatch):
+    _saidas, gravadas, _ = envio
+    foram = []
+    monkeypatch.setattr(rotas.registry, "get", lambda _k: _impl_que_falha_na(2, foram))
+    msg = _msg(content="Contrato", attachments_json=[{"kind": "document", "url": "https://r2/c.pdf", "name": "c.pdf"}])
+    db = _Db(msg)
+    r = _rodar(rotas.encaminhar_mensagem(1, 50, rotas.EncaminharIn(para=[2]), user=_user(), db=db))
+    (res,) = r["resultados"]
+    assert res["ok"] is False and res["parcial"] is True and "não encaminhe de novo" in res["erro"].lower()
+    assert len(foram) == 1 and foram[0].attachments[0].name == "c.pdf"  # o documento chegou
+    assert len(gravadas) == 1 and gravadas[0].content == "[document]" and gravadas[0].encaminhada is True
+    assert db.rollbacks == 0  # o que saiu fica no histórico
+
+
+def test_se_nada_saiu_a_recusa_e_inteira_e_nada_fica_gravado(envio, monkeypatch):
+    _saidas, gravadas, _ = envio
+    foram = []
+    monkeypatch.setattr(rotas.registry, "get", lambda _k: _impl_que_falha_na(1, foram))
+    db = _Db(_msg())
+    r = _rodar(rotas.encaminhar_mensagem(1, 50, rotas.EncaminharIn(para=[2]), user=_user(), db=db))
+    (res,) = r["resultados"]
+    assert res["ok"] is False and "parcial" not in res
+    assert foram == [] and gravadas == [] and db.rollbacks == 1

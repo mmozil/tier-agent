@@ -10,7 +10,8 @@ import { Check, Forward, Loader2, Search, X } from "lucide-react";
 import { Button, FC, btnPrimary, campoCls, iconBtn } from "@/components/ds/fc";
 
 export type DestinoDeEncaminhar = { id: number; titulo: string; subtitulo: string };
-export type ResultadoDeEncaminhar = { conversa: number; ok: boolean; nome?: string | null; erro?: string };
+/** `parcial`: uma parte chegou e o resto falhou — o que chegou já está na conversa, e repetir duplicaria. */
+export type ResultadoDeEncaminhar = { conversa: number; ok: boolean; nome?: string | null; erro?: string; parcial?: boolean };
 
 export const MAX_DESTINOS = 5;
 
@@ -38,7 +39,7 @@ export default function EncaminharMensagem({
   const [achadas, setAchadas] = useState<DestinoDeEncaminhar[] | null>(null);
   const [buscando, setBuscando] = useState(false);
   const [escolhidas, setEscolhidas] = useState<DestinoDeEncaminhar[]>([]);
-  const [erros, setErros] = useState<Record<number, string>>({});
+  const [erros, setErros] = useState<Record<number, { texto: string; parcial: boolean }>>({});
   const [enviando, setEnviando] = useState(false);
   const campo = useRef<HTMLInputElement | null>(null);
   // a lista recarrega a cada 10 s: com a função na dependência, a busca recomeçaria a cada volta
@@ -126,10 +127,15 @@ export default function EncaminharMensagem({
         onFechar();
         return;
       }
-      // ficam só as que não foram, com o motivo na linha; as que foram saem da seleção
-      const idsFalha = new Set(falhas.map((f) => f.conversa));
-      setEscolhidas((l) => l.filter((c) => idsFalha.has(c.id)));
-      setErros(Object.fromEntries(falhas.map((f) => [f.conversa, f.erro || "Não foi possível enviar agora"])));
+      // ficam marcadas só as que não foram, com o motivo na linha. As que foram EM PARTE saem da seleção
+      // com o aviso: o que chegou já está lá, e um segundo envio repetiria essa parte para o contato.
+      const repetir = new Set(falhas.filter((f) => !f.parcial).map((f) => f.conversa));
+      setEscolhidas((l) => l.filter((c) => repetir.has(c.id)));
+      setErros(
+        Object.fromEntries(
+          falhas.map((f) => [f.conversa, { texto: f.erro || "Não foi possível enviar agora", parcial: !!f.parcial }]),
+        ),
+      );
     } catch {
       /* a página já avisou */
     } finally {
@@ -225,7 +231,12 @@ export default function EncaminharMensagem({
                   <span className="min-w-0 flex-1">
                     <span className={`block text-[13px] truncate ${FC.ink}`}>{c.titulo}</span>
                     {c.subtitulo && <span className={`block text-[11.5px] truncate ${FC.sub}`}>{c.subtitulo}</span>}
-                    {erros[c.id] && <span className="block text-[11.5px] text-red-600 dark:text-red-400">Não foi: {erros[c.id]}</span>}
+                    {erros[c.id] && (
+                      <span className="block text-[11.5px] text-red-600 dark:text-red-400">
+                        {erros[c.id].parcial ? "Em parte: " : "Não foi: "}
+                        {erros[c.id].texto}
+                      </span>
+                    )}
                   </span>
                 </button>
               );
@@ -233,7 +244,11 @@ export default function EncaminharMensagem({
           )}
         </div>
 
-        <div className={`flex items-center justify-between gap-3 px-4 py-3 border-t ${FC.hair} shrink-0`}>
+        <div className={`px-4 py-3 border-t ${FC.hair} shrink-0 space-y-2.5`}>
+          <p className={`text-[11.5px] ${FC.sub}`}>
+            Como ao responder: a IA para de responder nessas conversas, e as que estão sem responsável ficam com você.
+          </p>
+          <div className="flex items-center justify-between gap-3">
           <span className={`text-[11.5px] ${FC.mut}`}>
             {escolhidas.length}/{MAX_DESTINOS} conversas
           </span>
@@ -245,6 +260,7 @@ export default function EncaminharMensagem({
               {enviando ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Forward className="w-3.5 h-3.5" />}
               {enviando ? "Encaminhando…" : escolhidas.length > 1 ? `Encaminhar para ${escolhidas.length}` : "Encaminhar"}
             </button>
+          </div>
           </div>
         </div>
       </div>

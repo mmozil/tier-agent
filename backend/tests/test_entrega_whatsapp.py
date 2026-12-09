@@ -158,20 +158,21 @@ def test_status_da_reacao_que_ja_chegou_e_soltado_da_conversa(sessao):
         TaWaEnvioStatus(wamid="reacao", connector_id=56, destino=WA, status="sent", ordem=1, criado_em=s(0)),
     ])
     sessao.commit()
-    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), "reacao", 17))
+    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), "reacao", 17, 56))
     sessao.commit()
     linha = sessao.query(TaWaEnvioStatus).filter_by(wamid="reacao").one()
-    assert (linha.conversation_id, linha.connector_id, linha.destino) == (None, None, None)
+    # o número fica (o relatório do oficial conta por número); sem destino o filtro do número não a acha
+    assert (linha.conversation_id, linha.connector_id, linha.destino) == (None, 56, None)
     msgs = sessao.query(TaMessageLog).all()
     assert _rodar(ew.da_conversa(_Db(sessao), conv, msgs))[10]["entrega"] == "lida"
 
 
 def test_reacao_sem_status_ainda_ganha_linha_solta(sessao):
-    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), "reacao2", 17))
+    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), "reacao2", 17, 56))
     sessao.commit()
     linha = sessao.query(TaWaEnvioStatus).filter_by(wamid="reacao2").one_or_none()
     assert linha is not None and linha.tenant_id == 17 and linha.status == "accepted"
-    assert (linha.conversation_id, linha.connector_id, linha.destino) == (None, None, None)
+    assert (linha.conversation_id, linha.connector_id, linha.destino) == (None, 56, None)
 
 
 def test_reacao_sem_wamid_nao_faz_nada(sessao):

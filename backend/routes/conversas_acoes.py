@@ -26,6 +26,7 @@ from routes.conversations import (
     _get_owned_conversation,
     _gravar_resposta,
     _guardar_chave_do_envio,
+    nome_para_baixar,
 )
 from services import engine_client
 from services import mensagens_marcadas as mensagens_marcadas_service
@@ -87,10 +88,18 @@ def o_que_encaminhar(msg) -> tuple[str, list[dict]]:
     texto = (msg.content or "").strip()
     if texto.lower() in _PLACEHOLDER:
         texto = ""
-    anexos = [
-        a for a in (msg.attachments_json or [])
-        if isinstance(a, dict) and a.get("url") and not a.get("erro") and a.get("kind") != "link"
-    ]
+    anexos = []
+    for i, a in enumerate(msg.attachments_json or []):
+        if not isinstance(a, dict) or not a.get("url") or a.get("erro") or a.get("kind") == "link":
+            continue
+        if a.get("kind") in ("document", "video") and not (a.get("name") or "").strip():
+            # sem nome o contato recebia «arquivo», sem extensão; o mesmo nome do «Baixar» do painel
+            a = {**a, "name": nome_para_baixar(a, msg.id, i)}
+        anexos.append(a)
+    # No áudio o texto gravado é a TRANSCRIÇÃO da máquina (ou «[áudio não compreendido]»), não algo que
+    # alguém escreveu: encaminhar mandaria isso como mensagem digitada (revisão de 09/12). Vai só o áudio.
+    if any(a.get("kind") == "audio" for a in anexos):
+        texto = ""
     return texto, anexos
 
 
@@ -104,8 +113,20 @@ async def _tamanho(url: str) -> int:
         return 0
 
 
+class EncaminhamentoParcial(Exception):
+    """Parte do balão saiu e parte não. O que saiu fica gravado na conversa de destino; tentar de novo
+    duplicaria a parte que já chegou, então a tela não oferece repetir."""
+
+    def __init__(self, detalhe: str):
+        super().__init__(detalhe)
+        self.detalhe = detalhe
+
+
 async def _encaminhar_para(db: AsyncSession, user: CurrentUser, destino_id: int, texto: str, anexos: list[dict]):
-    """Manda numa conversa de destino e grava lá como fala de quem encaminhou."""
+    """Manda numa conversa de destino e grava lá como fala de quem encaminhou.
+
+    Se uma parte sai e a seguinte falha, o que saiu fica gravado e a recusa diz para não repetir
+    (`EncaminhamentoParcial`): tentar de novo duplicaria o que a família já recebeu."""
     from services.anexo_oficial import legenda_vai_junto, mensagem_de_erro, tipo_no_oficial
     from services.proactive import marcar_eco_do_envio
 
@@ -130,8 +151,7 @@ async def _encaminhar_para(db: AsyncSession, user: CurrentUser, destino_id: int,
     impl = registry.get(conn.kind)
     cfg = ConnectorConfig(data=json.loads(decrypt(conn.config_json_enc)))
     enviado_em = datetime.utcnow()
-    resultado = None
-    texto_pendente = texto
+    estado: dict = {"resultado": None, "texto_saiu": ""}
     saiu: list[dict] = []
 
     async def _mandar(out: OutboundMessage):
@@ -141,44 +161,57 @@ async def _encaminhar_para(db: AsyncSession, user: CurrentUser, destino_id: int,
             status, texto_erro = mensagem_de_erro(getattr(e, "meta_code", None), getattr(e, "detalhe", None), str(e))
             raise HTTPException(status, texto_erro) from e
         await marcar_eco_do_envio(db, conn, r)
+        estado["resultado"] = r
         return r
 
-    for a in anexos:
-        kind = a.get("kind") or "document"
-        if kind == "sticker":
-            kind = "image"
-        mime = a.get("mime") or ""
-        if oficial:
-            kind = tipo_no_oficial(kind, mime, await _tamanho(a["url"]))
-        junto = bool(texto_pendente) and legenda_vai_junto(oficial, kind)
-        anexo = ConnectorAttachment(
-            kind=kind, url=a["url"], mime=mime or None,
-            name=(a.get("name") or "arquivo") if kind in ("document", "video") else None,
+    async def _gravar():
+        texto_saiu = estado["texto_saiu"]
+        conteudo = texto_saiu or (f"[{saiu[0].get('kind') or 'file'}]" if saiu else "")
+        msg = await _gravar_resposta(
+            db, conv, user, registro=registro, content=conteudo,
+            enviado={conteudo, texto_saiu}, enviado_em=enviado_em, anexos=list(saiu) or None,
         )
-        resultado = await _mandar(
-            OutboundMessage(
-                external_chat_id=conv.external_id,
-                content=texto_pendente if junto else "",
-                attachments=[anexo],
-                encaminhada=True,
-            )
-        )
-        if junto:
-            texto_pendente = ""
-        saiu.append(a)
-    if texto_pendente:
-        resultado = await _mandar(
-            OutboundMessage(external_chat_id=conv.external_id, content=texto_pendente, encaminhada=True)
-        )
+        msg.encaminhada = True
+        await db.commit()
+        await _guardar_chave_do_envio(db, msg, conv, conn, estado["resultado"])
 
-    conteudo = texto or (f"[{saiu[0].get('kind') or 'file'}]" if saiu else "")
-    msg = await _gravar_resposta(
-        db, conv, user, registro=registro, content=conteudo,
-        enviado={conteudo, texto}, enviado_em=enviado_em, anexos=saiu or None,
-    )
-    msg.encaminhada = True
-    await db.commit()
-    await _guardar_chave_do_envio(db, msg, conv, conn, resultado)
+    try:
+        texto_pendente = texto
+        for a in anexos:
+            kind = a.get("kind") or "document"
+            if kind == "sticker":
+                kind = "image"
+            mime = a.get("mime") or ""
+            if oficial:
+                kind = tipo_no_oficial(kind, mime, await _tamanho(a["url"]))
+            junto = bool(texto_pendente) and legenda_vai_junto(oficial, kind)
+            anexo = ConnectorAttachment(
+                kind=kind, url=a["url"], mime=mime or None,
+                name=(a.get("name") or "arquivo") if kind in ("document", "video") else None,
+            )
+            await _mandar(
+                OutboundMessage(
+                    external_chat_id=conv.external_id,
+                    content=texto_pendente if junto else "",
+                    attachments=[anexo],
+                    encaminhada=True,
+                )
+            )
+            saiu.append(a)
+            if junto:
+                estado["texto_saiu"] = texto_pendente
+                texto_pendente = ""
+        if texto_pendente:
+            await _mandar(OutboundMessage(external_chat_id=conv.external_id, content=texto_pendente, encaminhada=True))
+            estado["texto_saiu"] = texto_pendente
+    except HTTPException as e:
+        if not saiu and not estado["texto_saiu"]:
+            raise  # nada chegou à família: a recusa é inteira e dá para tentar de novo
+        await _gravar()
+        raise EncaminhamentoParcial(
+            f"Saiu só uma parte; o resto falhou ({e.detail}). Não encaminhe de novo para não duplicar."
+        ) from e
+    await _gravar()
     return conv
 
 
@@ -209,6 +242,9 @@ async def encaminhar_mensagem(
         try:
             conv = await _encaminhar_para(db, user, destino, texto, anexos)
             resultados.append({"conversa": destino, "ok": True, "nome": conv.contact_name})
+        except EncaminhamentoParcial as e:
+            # o que saiu já está gravado (commit feito): nada de rollback, e a tela não oferece repetir
+            resultados.append({"conversa": destino, "ok": False, "parcial": True, "erro": e.detalhe})
         except HTTPException as e:
             await db.rollback()
             resultados.append({"conversa": destino, "ok": False, "erro": e.detail})

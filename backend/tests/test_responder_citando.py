@@ -298,3 +298,14 @@ def test_wamid_por_mensagem_ignora_o_que_falhou():
     assert wamid_por_mensagem([(1, t, None)], [("wf", t + timedelta(seconds=1), 9, 131047, "x")]) == {}
     # a chave já gravada na mensagem vence o casamento por hora
     assert wamid_por_mensagem([(1, t, "wx")], [("wx", t + timedelta(minutes=30), 2, None, None)]) == {1: "wx"}
+
+
+def test_mensagem_apagada_nao_se_cita():
+    """Citar traria de volta, no balão do contato, o texto que acabou de ser apagado (revisão de 09/12)."""
+    with pytest.raises(HTTPException) as e:
+        _rodar(
+            conversations._citacao_para_envio(
+                _Db(_msg(apagada_em="2026-12-09")), _conv(), SimpleNamespace(kind="whatsapp"), 77
+            )
+        )
+    assert e.value.status_code == 422 and "apagada" in e.value.detail

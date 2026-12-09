@@ -208,8 +208,18 @@ def test_sem_cabecalho_de_tamanho_corta_no_teto(rota_baixar, monkeypatch):
     monkeypatch.setattr(rotas, "_LIMITE_DOWNLOAD", 3)
     estado = _cliente_falso(monkeypatch, headers={}, blocos=(b"ab", b"cd", b"ef"))
     r = _rodar(baixar(0))
-    assert _consumir(r) == b"ab"  # o segundo bloco já passaria do teto
+    # interrompe em vez de fechar o arquivo «completo»: um PDF cortado não pode parecer inteiro
+    with pytest.raises(RuntimeError):
+        _consumir(r)
     assert estado["fechado_resp"] and estado["fechado_cli"]
+
+
+def test_arquivo_comprimido_sai_sem_o_tamanho_do_armazenamento(rota_baixar, monkeypatch):
+    baixar, _ = rota_baixar([{"kind": "document", "url": "https://pub-tier.r2.dev/a.txt", "mime": "text/plain"}])
+    _cliente_falso(monkeypatch, headers={"content-length": "2", "content-encoding": "gzip"}, blocos=(b"descomprimido",))
+    r = _rodar(baixar(0))
+    assert r.headers.get("content-length") is None  # o «2» do armazenamento cortaria o arquivo no navegador
+    assert _consumir(r) == b"descomprimido"
 
 
 # ── reação no oficial ────────────────────────────────────────────────────────
@@ -295,7 +305,7 @@ def rota_reagir(monkeypatch):
     def montar(*, horas_desde_familia, dias_do_balao=0):
         agora = datetime.utcnow()
         conv = SimpleNamespace(id=1, external_id="5511987654321")
-        conn = SimpleNamespace(kind="whatsapp_cloud", config_json_enc="x")
+        conn = SimpleNamespace(id=56, kind="whatsapp_cloud", config_json_enc="x")
         msg = SimpleNamespace(
             id=2, conversation_id=1, role="user", wa_message_id="wamid.ALVO", reacoes_json=None,
             created_at=agora - timedelta(days=dias_do_balao),
@@ -328,8 +338,8 @@ def rota_reagir(monkeypatch):
         async def _canal(*_a, **_k):
             return conv, conn, False
 
-        async def _fora(_db, wamid, tenant_id):
-            separados.append((wamid, tenant_id))
+        async def _fora(_db, wamid, tenant_id, connector_id=None):
+            separados.append((wamid, tenant_id, connector_id))
 
         monkeypatch.setattr(rotas, "_canal_da_resposta", _canal)
         monkeypatch.setattr(rotas, "decrypt", lambda _x: "{}")
@@ -370,6 +380,15 @@ def test_reacao_oficial_dentro_da_janela_sai_e_separa_o_wamid_da_reacao(rota_rea
     reagir, enviados, separados, msg = rota_reagir(horas_desde_familia=2)
     r = _rodar(reagir())
     assert enviados == [("5511987654321", "wamid.ALVO", "👍")]
-    assert separados == [("wamid.REACAO", 17)]  # o status da reação não vira o tique de outra mensagem
+    assert separados == [("wamid.REACAO", 17, 56)]  # o status da reação não vira o tique de outra mensagem
     assert r["reacoes"]["nosso"]["emoji"] == "👍"
     assert msg.reacoes_json["nosso"]["nome"] == "Ana"
+
+
+def test_mensagem_apagada_nao_recebe_reacao(rota_reagir):
+    reagir, enviados, _, msg = rota_reagir(horas_desde_familia=1)
+    msg.apagada_em = "2026-12-09"
+    with pytest.raises(HTTPException) as e:
+        _rodar(reagir())
+    assert e.value.status_code == 422 and "apagada" in e.value.detail
+    assert enviados == []
