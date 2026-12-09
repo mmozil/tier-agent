@@ -299,6 +299,7 @@ def problema_de_falha(r: dict) -> dict | None:
             "tenant_id": r.get("tenant_id"),
             "agent_id": r.get("agent_id"),  # explica o silêncio só DESTE agente, não do tenant inteiro
             "tipo": "envio",
+            "numero": r.get("numero"),  # campos soltos: o e-mail ao cliente (vigia) não lê o título
             "severidade": "critico",
             "titulo": f"Respostas não saem pelo número {numero} de {tenant}",
             "corpo": (
@@ -327,6 +328,9 @@ def problema_de_numero(c: dict) -> dict | None:
         "chave": f"numero_{c['id']}",
         "tenant_id": c.get("tenant_id"),
         "tipo": "numero",
+        "numero": c.get("numero"),
+        "quem": c.get("dono") or c.get("perfil"),
+        "modo": c.get("modo"),
         "severidade": "critico" if agente else "alerta",
         "titulo": f"Número {c.get('numero') or '?'} de {tenant} desconectado ({status})",
         "corpo": (
@@ -399,6 +403,7 @@ def problema_de_silencio(a: dict) -> dict | None:
         "chave": f"silencio_{a['agent_id']}",
         "tenant_id": a.get("tenant_id"),
         "tipo": "silencio",
+        "pendentes": pendentes,
         "severidade": "critico",
         "titulo": f"IA de {tenant} sem responder — {pendentes} conversas esperando",
         "corpo": (

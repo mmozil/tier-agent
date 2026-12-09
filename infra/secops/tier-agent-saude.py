@@ -43,10 +43,49 @@ FORA_REALERTA_MIN = 60
 RESOLVER_APOS = 2  # rodadas seguidas sem o problema antes do «Resolvido»
 
 SECO = "--seco" in sys.argv
+CFG: dict = {}
+
+# Segunda via ao CLIENTE (e-mail simples, padrão Tier Empresas) — ver tier_agent_saude_cliente.py.
+# Importado à parte: se o módulo faltar ou quebrar, o aviso à Tier continua saindo igual.
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tier_agent_saude_cliente as cliente_mod
+except Exception as _e:  # noqa: BLE001
+    cliente_mod = None
+    sys.stderr.write(f"tier-agent-saude: aviso ao cliente desligado ({_e})\n")
 
 
 def log(msg: str) -> None:
     sys.stderr.write(f"tier-agent-saude: {msg}\n")
+
+
+def avisar_cliente(p: dict, momento: str, s: dict, agora: float) -> bool:
+    """Manda a versão do cliente (se a conta tiver destinatários na conf). Nunca levanta exceção."""
+    if cliente_mod is None:
+        return False
+    try:
+        para = cliente_mod.destinatarios(CFG, p.get("tenant_id"))
+        if not para:
+            return False
+        nome = cliente_mod.nome_cliente(CFG, p.get("tenant_id"))
+        quando = hora_br(agora if momento == "resolvido" else s.get("primeiro") or agora)
+        dur = duracao(agora - (s.get("primeiro") or agora)) if momento != "problema" else ""
+        msg = cliente_mod.mensagem(p, momento, nome, quando, dur)
+        if SECO:
+            print(f"[SECO] cliente {para}: {msg['assunto']}")
+            return True
+        ok, info = cliente_mod.enviar(CFG, para, msg, nome)
+        if not ok:
+            log(f"aviso ao cliente falhou ({p.get('chave')}): {info}")
+        return ok
+    except Exception as e:  # noqa: BLE001
+        log(f"aviso ao cliente quebrou ({p.get('chave')}): {e}")
+        return False
+
+
+def _guardar_para_cliente(s: dict, p: dict) -> None:
+    """O «Resolvido» ao cliente sai quando o problema já sumiu da lista: guarda o que ele precisa."""
+    s["cli"] = {k: p.get(k) for k in ("chave", "tenant_id", "tipo", "numero", "quem", "modo", "pendentes", "titulo", "corpo")}
 
 
 def load_conf(path: str) -> dict:
@@ -174,11 +213,17 @@ def tratar(estado: dict, p: dict, agora: float) -> None:
     if s["avisado"] is None:
         if s["vezes"] >= confirmar and avisar(p["titulo"], p["corpo"], sev, chave):
             s["avisado"] = agora
+            _guardar_para_cliente(s, p)
+            if avisar_cliente(p, "problema", s, agora):
+                s["cliente_avisado"] = agora
     elif agora - s["avisado"] >= realerta:
         titulo = f"Continua: {p['titulo']}"
         corpo = f"{p['corpo']}\n\nAberto desde {hora_br(s['primeiro'])} ({duracao(agora - s['primeiro'])})."
         if avisar(titulo, corpo, sev, chave):
             s["avisado"] = agora
+            _guardar_para_cliente(s, p)
+            if avisar_cliente(p, "continua", s, agora):
+                s["cliente_avisado"] = agora
     estado[chave] = s
 
 
@@ -215,11 +260,41 @@ def resolver(estado: dict, chave: str, agora: float) -> None:
         "info",
         chave + "_ok",
     ):
+        # O cliente só recebe «voltou ao normal» de problema que ele recebeu antes.
+        if s.get("cliente_avisado") and s.get("cli"):
+            avisar_cliente(s["cli"], "resolvido", s, agora)
         estado.pop(chave)  # «Resolvido» que não saiu tenta de novo na próxima rodada
+
+
+def teste_cliente(tenant_id: str) -> int:
+    """`--teste-cliente 17 [--cc a@b]`: manda o e-mail de TESTE aos destinatários daquela conta."""
+    if cliente_mod is None:
+        log("módulo do cliente não carregou")
+        return 2
+    para = cliente_mod.destinatarios(CFG, tenant_id)
+    if not para:
+        log(f"conta {tenant_id} sem AGENT_SAUDE_CLIENTE_{tenant_id} na conf")
+        return 2
+    cc = []
+    if "--cc" in sys.argv:
+        i = sys.argv.index("--cc")
+        cc = [e for e in (sys.argv[i + 1] if i + 1 < len(sys.argv) else "").split(",") if "@" in e]
+    nome = cliente_mod.nome_cliente(CFG, tenant_id)
+    msg = cliente_mod.teste(nome)
+    if SECO:
+        print(f"[SECO] teste para {para} cc {cc}: {msg['assunto']}")
+        return 0
+    ok, info = cliente_mod.enviar(CFG, para, msg, nome, cc=cc or None)
+    print(("enviado" if ok else "FALHOU") + f" para {para} cc {cc}: {info}")
+    return 0 if ok else 1
 
 
 def main() -> int:
     cfg = load_conf(CONF)
+    CFG.update(cfg)
+    if "--teste-cliente" in sys.argv:
+        i = sys.argv.index("--teste-cliente")
+        return teste_cliente(sys.argv[i + 1] if i + 1 < len(sys.argv) else "")
     segredo = cfg.get("SECOPS_WEBHOOK_SECRET") or ""
     if not segredo:
         log("SECOPS_WEBHOOK_SECRET ausente em " + CONF)
