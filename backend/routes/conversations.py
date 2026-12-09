@@ -1858,27 +1858,57 @@ async def reagir_mensagem(
 ):
     """Reage com emoji a um balão (21/10/2026) — o contato vê o emoji embaixo dele,
     como no WhatsApp. Mesma régua da resposta: quem não vê a conversa não reage, e
-    sai pelo número da conversa. Só mensagem com chave do WhatsApp (as novas)."""
+    sai pelo número da conversa. Só mensagem com chave do WhatsApp (as novas).
+
+    09/12/2026: também no número OFICIAL. A chave da mensagem do cliente vem gravada; a da
+    nossa vem do status de entrega (mesmo caminho do «responder citando»)."""
     conv, conn, _registro = await _canal_da_resposta(db, conversation_id, user)
     msg = await db.get(TaMessageLog, message_id)
     if not msg or msg.conversation_id != conv.id:
         raise HTTPException(404, "Mensagem não encontrada nesta conversa")
-    if conn.kind != "whatsapp":
-        raise HTTPException(422, "Reação só existe, por enquanto, no WhatsApp conectado por QR")
-    if not msg.wa_message_id:
-        raise HTTPException(422, "Esta mensagem é de antes das reações — reaja pelo celular")
+    if conn.kind not in ("whatsapp", "whatsapp_cloud"):
+        raise HTTPException(422, "Reação só existe no WhatsApp")
+    if msg.role in ("note", "ligacao"):
+        raise HTTPException(422, "Nota interna e ligação não recebem reação")
     emoji = (body.emoji or "").strip()[:8]
-    cfg = json.loads(decrypt(conn.config_json_enc))
-    chave = {
-        "id": msg.wa_message_id,
-        "remoteJid": msg.wa_remote_jid or conv.external_id,
-        "fromMe": bool(msg.wa_from_me),
-    }
-    try:
-        await engine_client.send_reaction(cfg["instance_id"], cfg["api_key"], chave=chave, emoji=emoji)
-    except Exception as e:
-        logger.exception("reação falhou conv=%s msg=%s", conversation_id, message_id)
-        raise HTTPException(502, f"O WhatsApp não aceitou a reação: {e}") from e
+    if conn.kind == "whatsapp_cloud":
+        wa_id = msg.wa_message_id
+        if not wa_id and msg.role in ("agent", "assistant"):
+            from services import entrega_whatsapp
+
+            try:
+                wa_id = await entrega_whatsapp.wamid_da_nossa(db, conv, msg)
+            except Exception:  # noqa: BLE001
+                logger.warning("chave da nossa mensagem não achada conv=%s msg=%s", conv.id, msg.id, exc_info=True)
+                wa_id = None
+        if not wa_id:
+            raise HTTPException(
+                422, "Esta mensagem não pode receber reação: é antiga ou não chegou à pessoa. Reaja pelo celular."
+            )
+        from services.anexo_oficial import mensagem_de_erro
+
+        impl = registry.get(conn.kind)
+        cfg_cloud = ConnectorConfig(data=json.loads(decrypt(conn.config_json_enc)))
+        try:
+            await impl.send_reaction(cfg_cloud, conv.external_id, wa_id, emoji)
+        except Exception as e:
+            logger.exception("reação (oficial) falhou conv=%s msg=%s", conversation_id, message_id)
+            status, texto_erro = mensagem_de_erro(getattr(e, "meta_code", None), getattr(e, "detalhe", None), str(e))
+            raise HTTPException(status, texto_erro) from e
+    else:
+        if not msg.wa_message_id:
+            raise HTTPException(422, "Esta mensagem é de antes das reações — reaja pelo celular")
+        cfg = json.loads(decrypt(conn.config_json_enc))
+        chave = {
+            "id": msg.wa_message_id,
+            "remoteJid": msg.wa_remote_jid or conv.external_id,
+            "fromMe": bool(msg.wa_from_me),
+        }
+        try:
+            await engine_client.send_reaction(cfg["instance_id"], cfg["api_key"], chave=chave, emoji=emoji)
+        except Exception as e:
+            logger.exception("reação falhou conv=%s msg=%s", conversation_id, message_id)
+            raise HTTPException(502, f"O WhatsApp não aceitou a reação: {e}") from e
     reacoes = dict(msg.reacoes_json or {})
     if emoji:
         reacoes["nosso"] = {
@@ -1890,6 +1920,98 @@ async def reagir_mensagem(
     msg.reacoes_json = reacoes or None
     await db.commit()
     return {"ok": True, "reacoes": reacoes}
+
+
+_LIMITE_DOWNLOAD = 64 * 1024 * 1024  # o maior anexo do WhatsApp é documento de 100 MB; acima disso, abrir pelo link
+_EXT_POR_TIPO = {"image": "jpg", "audio": "ogg", "video": "mp4", "sticker": "webp", "document": "bin"}
+_NOME_POR_TIPO = {"image": "foto", "audio": "audio", "video": "video", "sticker": "figurinha", "document": "documento"}
+
+
+def nome_para_baixar(anexo: dict, message_id: int, indice: int) -> str:
+    """Nome do arquivo baixado: o do documento quando existe; senão «foto-123.jpg» pela extensão do tipo."""
+    nome = (anexo.get("name") or "").strip().replace("/", "_").replace("\\", "_")
+    if nome:
+        return nome[:180]
+    kind = anexo.get("kind") or "document"
+    ext = mimetypes.guess_extension((anexo.get("mime") or "").split(";")[0].strip()) or ""
+    if not ext:
+        caminho = (anexo.get("url") or "").split("?")[0]
+        ext = os.path.splitext(caminho)[1] if "." in caminho.rsplit("/", 1)[-1] else ""
+    ext = ext or f".{_EXT_POR_TIPO.get(kind, 'bin')}"
+    sufixo = f"-{indice + 1}" if indice else ""
+    return f"{_NOME_POR_TIPO.get(kind, 'arquivo')}-{message_id}{sufixo}{ext}"
+
+
+def _content_disposition(nome: str) -> str:
+    from urllib.parse import quote
+
+    ascii_ = unicodedata.normalize("NFKD", nome).encode("ascii", "ignore").decode() or "arquivo"
+    ascii_ = re.sub(r'["\\\r\n]', "_", ascii_)
+    return f"attachment; filename=\"{ascii_}\"; filename*=UTF-8''{quote(nome)}"
+
+
+@router.get("/{conversation_id}/mensagens/{message_id}/anexos/{indice}")
+async def baixar_anexo(
+    conversation_id: int,
+    message_id: int,
+    indice: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Baixa um anexo do balão como ARQUIVO (09/12/2026, menu do clique direito → «Baixar»).
+
+    O armazenamento público não manda cabeçalho de CORS, então o navegador não consegue baixar
+    direto — passa por aqui. Só busca no host do NOSSO armazenamento (nada de URL qualquer: seria
+    um proxy aberto) e quem baixa é quem vê a conversa; o acesso fica no registro LGPD."""
+    from urllib.parse import urlparse
+
+    import httpx
+    from fastapi.responses import Response
+
+    from core.config import get_settings
+    from services import acesso_conversa
+
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    msg = await db.get(TaMessageLog, message_id)
+    if not msg or msg.conversation_id != conv.id:
+        raise HTTPException(404, "Mensagem não encontrada nesta conversa")
+    anexos = [a for a in (msg.attachments_json or []) if isinstance(a, dict)]
+    if indice < 0 or indice >= len(anexos):
+        raise HTTPException(404, "Anexo não encontrado")
+    a = anexos[indice]
+    url = (a.get("url") or "").strip()
+    if a.get("kind") == "link" or not url or a.get("erro"):
+        raise HTTPException(422, "Este anexo não tem arquivo para baixar")
+    host_nosso = urlparse(get_settings().r2_public_url or "").hostname
+    alvo = urlparse(url)
+    if not host_nosso or alvo.scheme != "https" or alvo.hostname != host_nosso:
+        raise HTTPException(422, "Este arquivo não está no armazenamento do sistema — abra pelo link")
+    await acesso_conversa.registrar(
+        db, tenant_id=user.tenant_id, conversation_ids=[conv.id], member_id=user.member_id, papel=user.role,
+        via="baixar_anexo",
+    )
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as cli, cli.stream("GET", url) as r:
+            if r.status_code != 200:
+                raise HTTPException(502, "O arquivo não está mais disponível no armazenamento")
+            partes, total = [], 0
+            async for bloco in r.aiter_bytes():
+                total += len(bloco)
+                if total > _LIMITE_DOWNLOAD:
+                    raise HTTPException(413, "Arquivo grande demais para baixar por aqui — abra pelo link")
+                partes.append(bloco)
+            tipo = (a.get("mime") or r.headers.get("content-type") or "application/octet-stream").split(";")[0]
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.warning("baixar anexo falhou conv=%s msg=%s: %s", conv.id, msg.id, e)
+        raise HTTPException(502, "Não foi possível buscar o arquivo agora. Tente de novo.") from e
+    nome = nome_para_baixar(a, msg.id, indice)
+    return Response(
+        content=b"".join(partes),
+        media_type=tipo,
+        headers={"Content-Disposition": _content_disposition(nome), "Cache-Control": "private, no-store"},
+    )
 
 
 # O WhatsApp aceita editar até 15 min depois do envio; a margem cobre o caminho até

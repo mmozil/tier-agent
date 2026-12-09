@@ -33,15 +33,23 @@ export function MenuDaConversa({
   const [pos, setPos] = useState({ left: x, top: y });
 
   // Cabe na tela: abre para a esquerda/para cima quando o clique foi perto da borda.
+  // 09/12/2026 — mede de novo quando o menu CRESCE (o «+» abre a grade de emojis): sem isso a
+  // grade saía pela borda de baixo quando o clique era no fim da tela.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const { width, height } = el.getBoundingClientRect();
-    const margem = 8;
-    setPos({
-      left: Math.max(margem, Math.min(x, window.innerWidth - width - margem)),
-      top: Math.max(margem, y + height + margem > window.innerHeight ? y - height : y),
-    });
+    const ajustar = () => {
+      const { width, height } = el.getBoundingClientRect();
+      const margem = 8;
+      const left = Math.max(margem, Math.min(x, window.innerWidth - width - margem));
+      const top = Math.max(margem, y + height + margem > window.innerHeight ? y - height : y);
+      setPos((p) => (p.left === left && p.top === top ? p : { left, top }));
+    };
+    ajustar();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(ajustar);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [x, y]);
 
   useEffect(() => {

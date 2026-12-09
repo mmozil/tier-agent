@@ -4,9 +4,74 @@
  * mesmo emoji tira. Só aparece em mensagem com chave do WhatsApp (as novas).
  */
 import { useState } from "react";
+import { Plus } from "lucide-react";
 import { FC } from "@/components/ds/fc";
 
 export const EMOJIS_DE_REACAO = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+/** 09/12/2026 — o «+» do WhatsApp: mais emojis para reagir, os mais usados em atendimento. */
+export const MAIS_EMOJIS = [
+  "😀", "😃", "😄", "😁", "😊", "🙂", "😉", "😍",
+  "🥰", "😘", "🤗", "🤩", "😎", "🤔", "🙄", "😅",
+  "🥲", "😭", "😡", "😱", "😴", "🤝", "👏", "🙌",
+  "👌", "✌️", "🤞", "💪", "👀", "🎉", "🥳", "🎂",
+  "🎁", "💙", "💚", "💛", "🧡", "💜", "🔥", "⭐",
+  "✅", "❌", "⚠️", "📌", "📅", "📚", "✏️", "🏫",
+];
+
+/**
+ * Fileira de emojis no topo do menu do balão, com o «+» que abre a grade (09/12/2026).
+ * Clicar no emoji que já é a reação tira a reação, como na barra do hover.
+ */
+export function EmojisDoMenu({
+  atual,
+  abertoInicial = false,
+  onEscolher,
+}: {
+  atual?: string | null;
+  abertoInicial?: boolean;
+  onEscolher: (emoji: string) => void;
+}) {
+  const [aberto, setAberto] = useState(abertoInicial);
+  const botao = (emo: string, grande: boolean) => {
+    const ja = atual === emo;
+    return (
+      <button
+        key={emo}
+        type="button"
+        title={ja ? "Tirar a reação" : `Reagir com ${emo}`}
+        aria-pressed={ja}
+        onClick={() => onEscolher(ja ? "" : emo)}
+        className={`${grande ? "h-8 w-8 text-[17px]" : "h-7 w-7 text-[16px]"} rounded-full leading-none transition-transform hover:scale-125 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#003083]/40 ${
+          ja ? "bg-[#003083]/[0.08] dark:bg-[#5b9bff]/[0.16]" : ""
+        }`}
+      >
+        {emo}
+      </button>
+    );
+  };
+  // a reação atual que não está nas 6 também aparece na fileira, para dar para tirar
+  const fila = atual && !EMOJIS_DE_REACAO.includes(atual) ? [...EMOJIS_DE_REACAO, atual] : EMOJIS_DE_REACAO;
+  return (
+    <div aria-label="Reagir">
+      <div className="flex items-center gap-0.5">
+        {fila.map((e) => botao(e, true))}
+        <button
+          type="button"
+          title={aberto ? "Menos emojis" : "Mais emojis"}
+          aria-expanded={aberto}
+          onClick={() => setAberto((v) => !v)}
+          className={`ml-0.5 h-8 w-8 rounded-full inline-flex items-center justify-center border ${FC.hair} ${FC.mut} hover:bg-black/[0.04] dark:hover:bg-white/[0.06] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#003083]/40 ${
+            aberto ? "bg-black/[0.04] dark:bg-white/[0.06]" : ""
+          }`}
+        >
+          <Plus className={`w-4 h-4 transition-transform ${aberto ? "rotate-45" : ""}`} />
+        </button>
+      </div>
+      {aberto && <div className="mt-1.5 grid grid-cols-8 gap-0.5">{MAIS_EMOJIS.map((e) => botao(e, false))}</div>}
+    </div>
+  );
+}
 
 export type Reacoes = {
   nosso?: { emoji: string; nome?: string | null; pelo_celular?: boolean } | null;
@@ -18,10 +83,13 @@ export function BarraDeReacao({
   atual,
   lado,
   onReagir,
+  onMais,
 }: {
   atual?: string | null;
   lado: "esquerda" | "direita";
   onReagir: (emoji: string) => Promise<void> | void;
+  /** «+»: abre o menu do balão com a grade de emojis aberta (09/12/2026). */
+  onMais?: (el: HTMLElement) => void;
 }) {
   const [enviando, setEnviando] = useState(false);
   // 09/12/2026 — a barra fica ACIMA do balão (antes entrava 12 px nele e cobria o texto).
@@ -55,6 +123,16 @@ export function BarraDeReacao({
           {e}
         </button>
       ))}
+      {onMais && (
+        <button
+          type="button"
+          title="Mais emojis"
+          onClick={(ev) => onMais(ev.currentTarget)}
+          className={`h-6 w-6 rounded-full inline-flex items-center justify-center ${FC.mut} hover:bg-black/[0.05] dark:hover:bg-white/[0.08]`}
+        >
+          <Plus className="w-3.5 h-3.5" />
+        </button>
+      )}
       </div>
     </div>
   );

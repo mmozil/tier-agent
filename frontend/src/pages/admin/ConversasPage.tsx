@@ -6,7 +6,7 @@ import {
   Check, CheckCheck, CircleAlert, MessageSquare, MessageSquareDot, MessageSquarePlus, RefreshCw, X, User, Hand, Bot, CheckCircle2, Trash2, Inbox, ArrowUp,
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
-  CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck, Reply, Pencil,
+  CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck, Reply, Pencil, Download,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -14,7 +14,7 @@ import { api } from "@/lib/api";
 import CannedPicker from "@/components/CannedPicker";
 import MidiaDaMensagem, { linkificar, type Anexo } from "@/components/inbox/MidiaDaMensagem";
 import TarefasCrm from "@/components/inbox/TarefasCrm";
-import { BarraDeReacao, ChipsDeReacao, EMOJIS_DE_REACAO, type Reacoes } from "@/components/inbox/Reacoes";
+import { BarraDeReacao, ChipsDeReacao, EmojisDoMenu, type Reacoes } from "@/components/inbox/Reacoes";
 import { BotaoEditar, EditorDoBalao, podeEditarMensagem } from "@/components/inbox/Edicao";
 import { BotaoResponder, CitacaoNoBalao, FaixaRespondendo, autorDaCitacao, podeCitar, trechoDoBalao, type Citacao } from "@/components/inbox/Citacao";
 import NovaConversa from "@/components/inbox/NovaConversa";
@@ -220,6 +220,25 @@ interface ConectorDaLateral {
 }
 
 type Attachment = Anexo;
+
+const EXT_POR_MIME: Record<string, string> = {
+  "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
+  "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac", "audio/amr": "amr",
+  "video/mp4": "mp4", "video/3gpp": "3gp", "application/pdf": "pdf",
+};
+const EXT_POR_TIPO: Record<string, string> = { image: "jpg", audio: "ogg", video: "mp4", sticker: "webp", document: "bin" };
+const NOME_POR_TIPO: Record<string, string> = { image: "foto", audio: "audio", video: "video", sticker: "figurinha", document: "documento" };
+
+/** Nome do arquivo baixado — o mesmo critério do servidor (`nome_para_baixar`): o do documento quando
+ *  existe; senão «foto-123.jpg». O cabeçalho do servidor não chega aqui (outro domínio, sem expose). */
+function nomeParaBaixar(a: Attachment, messageId: number, indice: number): string {
+  const nome = (a.name || "").trim().replace(/[/\\]/g, "_");
+  if (nome) return nome.slice(0, 180);
+  const mime = (a.mime || "").split(";")[0].trim().toLowerCase();
+  const daUrl = (a.url || "").split("?")[0].split("/").pop() || "";
+  const ext = EXT_POR_MIME[mime] || (daUrl.includes(".") ? daUrl.split(".").pop() : "") || EXT_POR_TIPO[a.kind] || "bin";
+  return `${NOME_POR_TIPO[a.kind] || "arquivo"}-${messageId}${indice ? `-${indice + 1}` : ""}.${ext}`;
+}
 
 interface Message {
   id: number;
@@ -905,7 +924,8 @@ export default function ConversasPage() {
   // estável: o menu reinstala os ouvintes e o foco a cada troca desta função
   const fecharMenuConversa = useCallback(() => setMenuConversa(null), []);
   // 09/12/2026 — botão direito no BALÃO abre o menu da mensagem, como no WhatsApp (antes vinha o do navegador).
-  const [menuMsg, setMenuMsg] = useState<{ m: Message; x: number; y: number; selecao: string } | null>(null);
+  // `emojis`: aberto pelo «+» da barra de reação — já mostra a grade inteira de emojis.
+  const [menuMsg, setMenuMsg] = useState<{ m: Message; x: number; y: number; selecao: string; emojis?: boolean } | null>(null);
   const fecharMenuMsg = useCallback(() => setMenuMsg(null), []);
   // 02/12/2026 (o Augusto, «igual ao WhatsApp»): marcar várias como lidas — todas da lista, ou as escolhidas.
   const [menuLista, setMenuLista] = useState(false);
@@ -1764,9 +1784,55 @@ export default function ConversasPage() {
     }
   }
 
-  /** Pode reagir pelo painel? Só no QR, em mensagem com chave do WhatsApp. */
+  /** Pode reagir pelo painel? Mensagem com chave do WhatsApp — no QR e, desde 09/12/2026, no oficial
+   *  (a nossa mensagem lá não guarda a chave: o servidor acha pelo status de entrega, igual ao citar). */
   function podeReagir(m: Message) {
-    return !!m.wa_message_id && openConv?.connector_kind === "whatsapp" && editandoId !== m.id;
+    if (editandoId === m.id || m.role === "note" || m.role === "ligacao") return false;
+    const canal = openConv?.connector_kind;
+    if (canal === "whatsapp") return !!m.wa_message_id;
+    if (canal !== "whatsapp_cloud") return false;
+    if (m.wa_message_id) return true;
+    return (m.role === "agent" || m.role === "assistant") && ["enviada", "entregue", "lida"].includes(m.entrega || "");
+  }
+
+  /** Anexos com arquivo de verdade (link e mídia que não baixou ficam de fora), com o índice original. */
+  function anexosParaBaixar(m: Message): { a: Attachment; i: number }[] {
+    return (m.attachments_json || [])
+      .map((a, i) => ({ a, i }))
+      .filter(({ a }) => a && a.kind !== "link" && !!a.url && !a.erro);
+  }
+
+  /** «Baixar»: o armazenamento não deixa o navegador baixar direto (sem CORS), então passa pelo servidor. */
+  async function baixarAnexos(m: Message) {
+    if (!openConv) return;
+    const lista = anexosParaBaixar(m);
+    for (const { a, i } of lista) {
+      try {
+        const { data } = await api.get<Blob>(`/conversations/${openConv.id}/mensagens/${m.id}/anexos/${i}`, {
+          responseType: "blob",
+        });
+        const href = URL.createObjectURL(data);
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = nomeParaBaixar(a, m.id, i);
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(href), 10_000);
+      } catch (e: any) {
+        let detalhe: unknown = e?.response?.data?.detail;
+        const corpo = e?.response?.data;
+        if (!detalhe && corpo instanceof Blob) {
+          try {
+            detalhe = JSON.parse(await corpo.text())?.detail;
+          } catch {
+            /* corpo não é JSON */
+          }
+        }
+        toast.error(typeof detalhe === "string" ? detalhe : "Não consegui baixar o arquivo");
+        return;
+      }
+    }
   }
 
   /** O que o menu do balão oferece — só o que o sistema já faz com aquela mensagem, naquele canal. */
@@ -1787,6 +1853,15 @@ export default function ConversasPage() {
             .then(() => toast.success("Copiado"))
             .catch(() => toast.error("Não consegui copiar"));
         },
+      });
+    }
+    const arquivos = anexosParaBaixar(m).length;
+    if (openConv && arquivos) {
+      acoes.push({
+        chave: "baixar",
+        icone: Download,
+        rotulo: arquivos > 1 ? `Baixar ${arquivos} arquivos` : "Baixar",
+        fazer: () => void baixarAnexos(m),
       });
     }
     if (openConv && editandoId !== m.id && podeEditarMensagem(m, me?.member_id)) {
@@ -2759,36 +2834,24 @@ export default function ConversasPage() {
           )}
           {menuMsg && (
             <MenuDaConversa
+              // outra mensagem/posição = menu novo (a grade de emojis nasce aberta ou fechada de novo)
+              key={`${menuMsg.m.id}:${menuMsg.x}:${menuMsg.y}:${menuMsg.emojis ? 1 : 0}`}
               x={menuMsg.x}
               y={menuMsg.y}
               acoes={acoesDaMensagem(menuMsg.m, menuMsg.selecao)}
               fechar={fecharMenuMsg}
               cabecalho={
                 podeReagir(menuMsg.m) ? (
-                  <div className="flex items-center gap-0.5" aria-label="Reagir">
-                    {EMOJIS_DE_REACAO.map((emo) => {
-                      // a versão mais nova da mensagem: a lista recarrega enquanto o menu está aberto
-                      const atual = (msgs.find((x) => x.id === menuMsg.m.id) ?? menuMsg.m).reacoes_json?.nosso?.emoji === emo;
-                      return (
-                        <button
-                          key={emo}
-                          type="button"
-                          title={atual ? "Tirar a reação" : `Reagir com ${emo}`}
-                          aria-pressed={atual}
-                          onClick={() => {
-                            const alvo = menuMsg.m;
-                            fecharMenuMsg();
-                            void reagir(alvo, atual ? "" : emo);
-                          }}
-                          className={`h-8 w-8 rounded-full text-[17px] leading-none transition-transform hover:scale-125 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#003083]/40 ${
-                            atual ? "bg-[#003083]/[0.08] dark:bg-[#5b9bff]/[0.16]" : ""
-                          }`}
-                        >
-                          {emo}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <EmojisDoMenu
+                    // a versão mais nova da mensagem: a lista recarrega enquanto o menu está aberto
+                    atual={(msgs.find((x) => x.id === menuMsg.m.id) ?? menuMsg.m).reacoes_json?.nosso?.emoji}
+                    abertoInicial={!!menuMsg.emojis}
+                    onEscolher={(emo) => {
+                      const alvo = menuMsg.m;
+                      fecharMenuMsg();
+                      void reagir(alvo, emo);
+                    }}
+                  />
                 ) : undefined
               }
             />
@@ -3077,11 +3140,12 @@ export default function ConversasPage() {
                 return (
                   <div key={m.id} id={`msg-${m.id}`} className={`flex flex-col ${isUser ? "items-start" : "items-end"}`}>
                     <div
-                      // Botão direito = menu da mensagem (09/12/2026). Link, mídia e o editor aberto seguem com o
-                      // menu do navegador (abrir em nova aba, salvar imagem, corretor); Shift+direito também.
+                      // Botão direito = menu da mensagem (09/12/2026). Link, vídeo/áudio e o editor aberto seguem com
+                      // o menu do navegador (nova aba, controles, corretor); Shift+direito também. A FOTO abre o nosso
+                      // menu (tem «Baixar» e reagir); o do navegador continua no Shift+direito.
                       onContextMenu={(e) => {
                         const alvo = e.target as Element;
-                        if (e.shiftKey || alvo.closest("a, img, video, audio, textarea, input")) return;
+                        if (e.shiftKey || alvo.closest("a, video, audio, textarea, input")) return;
                         const sel = window.getSelection();
                         const selecao =
                           sel && !sel.isCollapsed && sel.anchorNode && e.currentTarget.contains(sel.anchorNode) ? sel.toString().trim() : "";
@@ -3142,9 +3206,17 @@ export default function ConversasPage() {
                       {openConv && openConv.status !== "closed" && editandoId !== m.id && podeCitar(m, openConv.connector_kind) && (
                         <BotaoResponder lado={lado} onClick={() => citar(m)} />
                       )}
-                      {/* Reagir pelo painel ainda é só no QR — o oficial também guarda a chave agora (para citar). */}
+                      {/* Reagir pelo painel: QR e oficial (09/12/2026). O «+» abre o menu já com todos os emojis. */}
                       {openConv && podeReagir(m) && (
-                        <BarraDeReacao lado={lado} atual={m.reacoes_json?.nosso?.emoji} onReagir={(emoji) => reagir(m, emoji)} />
+                        <BarraDeReacao
+                          lado={lado}
+                          atual={m.reacoes_json?.nosso?.emoji}
+                          onReagir={(emoji) => reagir(m, emoji)}
+                          onMais={(el) => {
+                            const r = el.getBoundingClientRect();
+                            setMenuMsg({ m, x: r.left, y: r.bottom + 4, selecao: "", emojis: true });
+                          }}
+                        />
                       )}
                     </div>
                     <ChipsDeReacao reacoes={m.reacoes_json ?? null} lado={lado} />

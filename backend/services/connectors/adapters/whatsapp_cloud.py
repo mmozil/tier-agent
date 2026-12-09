@@ -155,6 +155,36 @@ class WhatsAppCloudConnector:
             )
         return r.json()
 
+    async def send_reaction(self, config: ConnectorConfig, to: str, message_id: str, emoji: str) -> dict:
+        """Reação com emoji a uma mensagem (09/12/2026). Emoji vazio tira a reação — é assim
+        que a Graph API desfaz. Segue a janela de 24 h como qualquer mensagem livre."""
+        phone_number_id, token = resolve_cloud_creds(config)
+        if not phone_number_id or not token:
+            raise ConnectorError("Config Cloud API incompleta (phone_number_id + token)", kind=self.kind)
+        body = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": normalize_wa_number(to),
+            "type": "reaction",
+            "reaction": {"message_id": str(message_id), "emoji": emoji or ""},
+        }
+        async with httpx.AsyncClient(timeout=30) as cli:
+            r = await cli.post(
+                f"{GRAPH_BASE}/{phone_number_id}/messages",
+                json=body,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+        if r.status_code >= 400:
+            code, detalhe = erro_da_meta(r)
+            raise ConnectorError(
+                f"Cloud API retornou {r.status_code}: {r.text[:300]}",
+                kind=self.kind,
+                status_code=r.status_code,
+                meta_code=code,
+                detalhe=detalhe,
+            )
+        return r.json()
+
     async def send_template(
         self, config: ConnectorConfig, to: str, template_name: str, lang: str = "pt_BR",
         components: list | None = None,
