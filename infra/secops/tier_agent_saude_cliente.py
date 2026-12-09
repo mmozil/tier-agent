@@ -236,7 +236,17 @@ def texto(c: dict, cliente: str) -> dict:
 
 # ── HTML (tabelas e estilo inline: é o que todo cliente de e-mail entende) ────────────────────────
 
-_F = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+# 09/12/2026 (2ª versão, a pedido do dono: «muito peso nos títulos e pouco nos textos»). Inter carrega
+# onde o cliente de e-mail aceita fonte (Apple Mail, iPhone, Outlook do Mac); o Gmail não carrega fonte
+# nenhuma e cai na reserva: Helvetica Neue no Mac/iPhone, Roboto no Android, Segoe UI no Windows.
+# O equilíbrio vem do PESO, não da fonte: título 400 maior (não 700), corpo mais escuro, valor sem negrito.
+# Nada de 500 no título: a Segoe UI (reserva do Windows) desenha 500 quase como seminegrito.
+_F = "'Inter','Helvetica Neue',Roboto,'Segoe UI',Helvetica,Arial,sans-serif"
+_FONTE_WEB = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500&display=swap"
+_TINTA = "#18181B"  # título e valores
+_TEXTO = "#3F3F46"  # corpo — mais escuro que antes (#52525B): o texto precisa de presença
+_APOIO = "#8B8B94"  # rótulos e notas
+_LINHA = "#EEEEF0"
 
 
 def _e(s) -> str:
@@ -247,49 +257,51 @@ def montar_html(*, estado: str, titulo: str, o_que: str, linhas: list, passos: l
                 rotulo_passos: str = "O que fazer", numerado: bool = True) -> str:
     chip_txt, chip_cor = _CHIP.get(estado, _CHIP["problema"])
     linhas_html = "".join(
-        f'<tr><td style="padding:9px 0;border-top:1px solid #EFEFF1;color:#71717A;font-size:13px;width:150px;'
-        f'font-family:{_F};">{_e(k)}</td><td style="padding:9px 0;border-top:1px solid #EFEFF1;color:#18181B;'
-        f'font-size:14px;font-weight:600;font-family:{_F};">{_e(v)}</td></tr>'
+        f'<tr><td style="padding:11px 0;border-top:1px solid {_LINHA};color:{_APOIO};font-size:13px;width:140px;'
+        f'font-weight:400;font-family:{_F};">{_e(k)}</td><td style="padding:11px 0;border-top:1px solid {_LINHA};'
+        f'color:{_TINTA};font-size:14px;font-weight:400;font-family:{_F};">{_e(v)}</td></tr>'
         for k, v in linhas
         if v
     )
     if linhas_html:
         linhas_html = (
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
-            f'style="margin:0 0 24px 0;border-bottom:1px solid #EFEFF1;">{linhas_html}</table>'
+            f'style="margin:0 0 28px 0;border-bottom:1px solid {_LINHA};">{linhas_html}</table>'
         )
     passos_html = ""
     if passos:
         def marca(i: int) -> str:
             if numerado:
-                return (f'<div style="width:20px;height:20px;line-height:20px;border-radius:10px;background:#18181B;'
-                        f'color:#ffffff;font-size:11px;font-weight:700;text-align:center;font-family:{_F};">{i}</div>')
-            return '<div style="width:6px;height:6px;border-radius:3px;background:#18181B;margin:8px 0 0 7px;"></div>'
+                return (f'<div style="width:22px;height:22px;line-height:20px;border-radius:11px;border:1px solid #E4E4E7;'
+                        f'background:#FAFAFA;color:#52525B;font-size:12px;font-weight:400;text-align:center;'
+                        f'box-sizing:border-box;font-family:{_F};">{i}</div>')
+            return '<div style="width:5px;height:5px;border-radius:3px;background:#A1A1AA;margin:9px 0 0 8px;"></div>'
 
         itens = "".join(
-            f'<tr><td valign="top" style="width:28px;padding:0 0 12px 0;">{marca(i)}</td><td style="padding:1px 0 12px 0;'
-            f'color:#3F3F46;font-size:14px;line-height:21px;font-family:{_F};">{_e(t)}</td></tr>'
+            f'<tr><td valign="top" style="width:34px;padding:0 0 14px 0;">{marca(i)}</td><td style="padding:1px 0 14px 0;'
+            f'color:{_TEXTO};font-size:15px;line-height:23px;font-weight:400;font-family:{_F};">{_e(t)}</td></tr>'
             for i, t in enumerate(passos, 1)
         )
         passos_html = (
-            f'<p style="margin:0 0 12px 0;color:#71717A;font-size:11px;font-weight:600;letter-spacing:.08em;'
-            f'text-transform:uppercase;font-family:{_F};">{_e(rotulo_passos)}</p>'
+            f'<p style="margin:0 0 14px 0;color:{_TINTA};font-size:16px;line-height:22px;font-weight:400;'
+            f'font-family:{_F};">{_e(rotulo_passos)}</p>'
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
-            f'style="margin:0 0 12px 0;">{itens}</table>'
+            f'style="margin:0 0 10px 0;">{itens}</table>'
         )
     botao_html = ""
     if botao:
         txt, url = botao
         botao_html = (
-            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 8px 0;">'
-            f'<tr><td style="border-radius:999px;background:#18181B;"><a href="{_e(url)}" '
-            f'style="display:inline-block;padding:11px 22px;color:#ffffff;font-size:14px;font-weight:600;'
-            f'text-decoration:none;border-radius:999px;font-family:{_F};">{_e(txt)}</a></td></tr></table>'
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:6px 0 8px 0;">'
+            f'<tr><td style="border-radius:999px;background:{_TINTA};"><a href="{_e(url)}" '
+            f'style="display:inline-block;padding:12px 24px;color:#ffffff;font-size:14px;font-weight:500;'
+            f'letter-spacing:.005em;text-decoration:none;border-radius:999px;font-family:{_F};">{_e(txt)}</a></td></tr></table>'
         )
     return f"""<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light"><title>{_e(titulo)}</title></head>
-<body style="margin:0;padding:0;background:#F4F4F5;">
+<meta name="color-scheme" content="light"><title>{_e(titulo)}</title>
+<link rel="stylesheet" href="{_FONTE_WEB}"></head>
+<body style="margin:0;padding:0;background:#F4F4F5;-webkit-font-smoothing:antialiased;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#F4F4F5;">
 <tr><td align="center" style="padding:28px 12px;">
 <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"
@@ -297,19 +309,19 @@ def montar_html(*, estado: str, titulo: str, o_que: str, linhas: list, passos: l
 <tr><td style="padding:0;line-height:0;font-size:0;">
 <img src="{CABECALHO}" width="600" alt="Tier Empresas" style="display:block;width:100%;max-width:600px;height:auto;border:0;">
 </td></tr>
-<tr><td style="padding:8px 32px 28px 32px;">
-<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px 0;"><tr>
-<td style="border:1px solid #E8E8EB;border-radius:999px;padding:4px 11px 4px 9px;font-size:12px;color:#3F3F46;font-family:{_F};">
-<span style="display:inline-block;width:7px;height:7px;border-radius:4px;background:{chip_cor};margin-right:6px;vertical-align:middle;"></span><span style="vertical-align:middle;">{_e(chip_txt)}</span></td>
+<tr><td style="padding:10px 36px 32px 36px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 18px 0;"><tr>
+<td style="border:1px solid #E8E8EB;border-radius:999px;padding:4px 11px 4px 9px;font-size:12px;color:#52525B;font-weight:400;font-family:{_F};">
+<span style="display:inline-block;width:6px;height:6px;border-radius:3px;background:{chip_cor};margin-right:7px;vertical-align:middle;"></span><span style="vertical-align:middle;">{_e(chip_txt)}</span></td>
 </tr></table>
-<h1 style="margin:0 0 10px 0;color:#18181B;font-size:22px;line-height:29px;font-weight:700;letter-spacing:-0.01em;font-family:{_F};">{_e(titulo)}</h1>
-<p style="margin:0 0 24px 0;color:#52525B;font-size:15px;line-height:23px;font-family:{_F};">{_e(o_que)}</p>
+<h1 style="margin:0 0 12px 0;color:{_TINTA};font-size:26px;line-height:34px;font-weight:400;letter-spacing:-0.02em;font-family:{_F};">{_e(titulo)}</h1>
+<p style="margin:0 0 28px 0;color:{_TEXTO};font-size:15.5px;line-height:25px;font-weight:400;font-family:{_F};">{_e(o_que)}</p>
 {linhas_html}{passos_html}{botao_html}
-<p style="margin:20px 0 0 0;color:#71717A;font-size:13px;line-height:20px;font-family:{_F};">Ficou alguma dúvida? É só responder este e-mail.</p>
+<p style="margin:22px 0 0 0;color:{_APOIO};font-size:13px;line-height:20px;font-weight:400;font-family:{_F};">Ficou alguma dúvida? É só responder este e-mail.</p>
 </td></tr>
-<tr><td style="padding:18px 32px 22px 32px;border-top:1px solid #EFEFF1;">
+<tr><td style="padding:18px 36px 22px 36px;border-top:1px solid {_LINHA};">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-<td style="color:#A1A1AA;font-size:12px;line-height:18px;font-family:{_F};">{_e(rodape)}</td>
+<td style="color:#A1A1AA;font-size:12px;line-height:18px;font-weight:400;font-family:{_F};">{_e(rodape)}</td>
 <td align="right" style="width:120px;"><img src="{LOGO}" width="104" alt="Tier Empresas" style="display:block;width:104px;height:auto;border:0;opacity:.75;"></td>
 </tr></table>
 </td></tr>
