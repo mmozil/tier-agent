@@ -1,0 +1,217 @@
+"""Ações do menu do balão que mudam o que o contato vê (09/12/2026): «Apagar para todos» e «Encaminhar».
+
+Ficam fora de `routes/conversations.py` (que já passa de 2 mil linhas), com o mesmo prefixo. As regras
+de quem pode o quê vêm das mesmas funções da resposta: quem não enxerga a conversa não apaga nem
+encaminha, e o envio sai sempre pelo número DA conversa de destino.
+"""
+
+import json
+import logging
+from datetime import datetime, timedelta
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.auth import CurrentUser, get_current_user
+from core.db import get_db
+from core.encryption import decrypt
+from models import TaMessageLog
+from routes.conversations import (
+    MessageOut,
+    _canal_da_resposta,
+    _get_owned_conversation,
+    _gravar_resposta,
+    _guardar_chave_do_envio,
+)
+from services import engine_client
+from services.apagar_mensagem import motivo_para_nao_apagar, quem_apagou
+from services.connectors import registry
+from services.connectors.base import ConnectorAttachment, ConnectorConfig, OutboundMessage
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/conversations", tags=["conversations"])
+
+_PLACEHOLDER = ("[image]", "[audio]", "[video]", "[document]", "[sticker]", "[file]")
+MAX_DESTINOS = 5  # o WhatsApp também limita; mais que isso vira disparo, que tem caminho próprio
+
+
+# ── Apagar para todos ────────────────────────────────────────────────────────
+
+
+@router.post("/{conversation_id}/mensagens/{message_id}/apagar", response_model=MessageOut)
+async def apagar_mensagem(
+    conversation_id: int,
+    message_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """O contato passa a ver «Esta mensagem foi apagada». Só no QR, só o que saiu do nosso número,
+    até 2 dias (`services/apagar_mensagem.py`). O texto fica para a equipe, com quem apagou."""
+    conv, conn, _registro = await _canal_da_resposta(db, conversation_id, user)
+    msg = await db.get(TaMessageLog, message_id)
+    if not msg or msg.conversation_id != conv.id:
+        raise HTTPException(404, "Mensagem não encontrada nesta conversa")
+    motivo = motivo_para_nao_apagar(msg, user, conn.kind)
+    if motivo:
+        raise HTTPException(422, motivo)
+    cfg = json.loads(decrypt(conn.config_json_enc))
+    chave = {"id": msg.wa_message_id, "remoteJid": msg.wa_remote_jid or conv.external_id, "fromMe": True}
+    try:
+        await engine_client.send_revoke(cfg["instance_id"], cfg["api_key"], chave=chave)
+    except Exception as e:
+        logger.exception("apagar falhou conv=%s msg=%s", conversation_id, message_id)
+        raise HTTPException(502, "O WhatsApp não aceitou apagar agora. Confira se o número está conectado.") from e
+    msg.apagada_em = datetime.utcnow()
+    msg.apagada_por = quem_apagou(user, msg.apagada_em)
+    await db.commit()
+    await db.refresh(msg)
+    return msg
+
+
+# ── Encaminhar ───────────────────────────────────────────────────────────────
+
+
+class EncaminharIn(BaseModel):
+    para: list[int] = Field(min_length=1, max_length=MAX_DESTINOS)
+
+
+def o_que_encaminhar(msg) -> tuple[str, list[dict]]:
+    """(texto, anexos) que saem no encaminhamento. Link vira texto (a capinha o WhatsApp refaz);
+    mídia que não baixou não tem o que mandar."""
+    texto = (msg.content or "").strip()
+    if texto.lower() in _PLACEHOLDER:
+        texto = ""
+    anexos = [
+        a for a in (msg.attachments_json or [])
+        if isinstance(a, dict) and a.get("url") and not a.get("erro") and a.get("kind") != "link"
+    ]
+    return texto, anexos
+
+
+async def _tamanho(url: str) -> int:
+    """Tamanho do arquivo (para a regra de tipo da Meta). Sem resposta, 0 — a Meta decide."""
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=False) as cli:
+            r = await cli.head(url)
+        return int(r.headers.get("content-length") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def _encaminhar_para(db: AsyncSession, user: CurrentUser, destino_id: int, texto: str, anexos: list[dict]):
+    """Manda numa conversa de destino e grava lá como fala de quem encaminhou."""
+    from services.anexo_oficial import legenda_vai_junto, mensagem_de_erro, tipo_no_oficial
+    from services.proactive import marcar_eco_do_envio
+
+    conv, conn, registro = await _canal_da_resposta(db, destino_id, user)
+    if conn.kind not in ("whatsapp", "whatsapp_cloud"):
+        raise HTTPException(422, "Encaminhar só existe no WhatsApp")
+    oficial = conn.kind == "whatsapp_cloud"
+    if oficial:
+        # Fora da janela a Meta só entrega modelo aprovado — e a recusa pode chegar DEPOIS, pelo webhook
+        # (o painel mostraria «encaminhada» e a pessoa nunca receberia). Mesma régua do aviso do compositor.
+        ultima_da_familia = (
+            await db.execute(
+                select(func.max(TaMessageLog.created_at)).where(
+                    TaMessageLog.conversation_id == conv.id, TaMessageLog.role == "user"
+                )
+            )
+        ).scalar()
+        if not ultima_da_familia or datetime.utcnow() - ultima_da_familia > timedelta(hours=24):
+            raise HTTPException(
+                422, "Faz mais de 24 h que este contato não escreve: no número oficial só sai modelo aprovado."
+            )
+    impl = registry.get(conn.kind)
+    cfg = ConnectorConfig(data=json.loads(decrypt(conn.config_json_enc)))
+    enviado_em = datetime.utcnow()
+    resultado = None
+    texto_pendente = texto
+    saiu: list[dict] = []
+
+    async def _mandar(out: OutboundMessage):
+        try:
+            r = await impl.send(cfg, out)
+        except Exception as e:
+            status, texto_erro = mensagem_de_erro(getattr(e, "meta_code", None), getattr(e, "detalhe", None), str(e))
+            raise HTTPException(status, texto_erro) from e
+        await marcar_eco_do_envio(db, conn, r)
+        return r
+
+    for a in anexos:
+        kind = a.get("kind") or "document"
+        if kind == "sticker":
+            kind = "image"
+        mime = a.get("mime") or ""
+        if oficial:
+            kind = tipo_no_oficial(kind, mime, await _tamanho(a["url"]))
+        junto = bool(texto_pendente) and legenda_vai_junto(oficial, kind)
+        anexo = ConnectorAttachment(
+            kind=kind, url=a["url"], mime=mime or None,
+            name=(a.get("name") or "arquivo") if kind in ("document", "video") else None,
+        )
+        resultado = await _mandar(
+            OutboundMessage(
+                external_chat_id=conv.external_id,
+                content=texto_pendente if junto else "",
+                attachments=[anexo],
+                encaminhada=True,
+            )
+        )
+        if junto:
+            texto_pendente = ""
+        saiu.append(a)
+    if texto_pendente:
+        resultado = await _mandar(
+            OutboundMessage(external_chat_id=conv.external_id, content=texto_pendente, encaminhada=True)
+        )
+
+    conteudo = texto or (f"[{saiu[0].get('kind') or 'file'}]" if saiu else "")
+    msg = await _gravar_resposta(
+        db, conv, user, registro=registro, content=conteudo,
+        enviado={conteudo, texto}, enviado_em=enviado_em, anexos=saiu or None,
+    )
+    msg.encaminhada = True
+    await db.commit()
+    await _guardar_chave_do_envio(db, msg, conv, conn, resultado)
+    return conv
+
+
+@router.post("/{conversation_id}/mensagens/{message_id}/encaminhar", response_model=dict)
+async def encaminhar_mensagem(
+    conversation_id: int,
+    message_id: int,
+    body: EncaminharIn,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Encaminha o balão (texto e arquivos) para até 5 conversas. No QR o contato vê «Encaminhada»;
+    no oficial sai como mensagem nova e segue a janela de 24 h. Cada destino responde por si:
+    um que falha não impede os outros."""
+    origem = await _get_owned_conversation(db, conversation_id, user)
+    msg = await db.get(TaMessageLog, message_id)
+    if not msg or msg.conversation_id != origem.id:
+        raise HTTPException(404, "Mensagem não encontrada nesta conversa")
+    if msg.role in ("note", "ligacao"):
+        raise HTTPException(422, "Nota interna e ligação não se encaminham")
+    if msg.apagada_em:
+        raise HTTPException(422, "Esta mensagem foi apagada")
+    texto, anexos = o_que_encaminhar(msg)
+    if not texto and not anexos:
+        raise HTTPException(422, "Esta mensagem não tem texto nem arquivo para encaminhar")
+    resultados = []
+    for destino in dict.fromkeys(body.para):  # sem repetir destino
+        try:
+            conv = await _encaminhar_para(db, user, destino, texto, anexos)
+            resultados.append({"conversa": destino, "ok": True, "nome": conv.contact_name})
+        except HTTPException as e:
+            await db.rollback()
+            resultados.append({"conversa": destino, "ok": False, "erro": e.detail})
+        except Exception:  # noqa: BLE001 — um destino não derruba os outros
+            await db.rollback()
+            logger.exception("encaminhar falhou origem=%s msg=%s destino=%s", conversation_id, message_id, destino)
+            resultados.append({"conversa": destino, "ok": False, "erro": "Não foi possível enviar agora"})
+    return {"resultados": resultados}

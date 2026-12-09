@@ -104,7 +104,8 @@ async def em_andamento(db, conversation_id: int, history: list[dict] | None = No
 
 
 async def falas_da_equipe(db, conversation_id: int) -> list[str]:
-    """O que a equipe escreveu (fora modelo e disparo, que já estão no histórico). Nunca levanta."""
+    """O que a equipe escreveu (fora modelo e disparo, que já estão no histórico). Nunca levanta.
+    Mensagem apagada para todos (09/12/2026) fica de fora: o contato não a vê mais, e a IA repetiria."""
     from services.disparo_oficial import MARCA_DISPARO, MARCA_MODELO
 
     try:
@@ -112,7 +113,7 @@ async def falas_da_equipe(db, conversation_id: int) -> list[str]:
             await db.execute(
                 sa_text(
                     "SELECT content FROM ta_message_log WHERE conversation_id = :c AND role = 'agent' "
-                    "AND content IS NOT NULL AND COALESCE(model_used, '') NOT LIKE :d "
+                    "AND content IS NOT NULL AND apagada_em IS NULL AND COALESCE(model_used, '') NOT LIKE :d "
                     "AND COALESCE(model_used, '') NOT LIKE :m ORDER BY id DESC LIMIT :n"
                 ),
                 {"c": conversation_id, "d": f"{MARCA_DISPARO}%", "m": f"{MARCA_MODELO}%", "n": MAX_EQUIPE},

@@ -9,6 +9,8 @@ export interface AcaoDaConversa {
   icone: ComponentType<{ className?: string }>;
   rotulo: string;
   fazer: () => void;
+  /** 09/12/2026 — ação que muda o que o CONTATO vê sem volta (apagar para todos): em vermelho. */
+  perigo?: boolean;
 }
 
 /**
@@ -114,7 +116,7 @@ export function MenuDaConversa({
             fechar();
             a.fazer();
           }}
-          className={`w-full h-8 px-3 flex items-center gap-2.5 text-left text-[13px] ${FC.ink} ${FC.hover} focus:outline-none focus-visible:bg-black/[0.04] dark:focus-visible:bg-white/[0.04]`}
+          className={`w-full h-8 px-3 flex items-center gap-2.5 text-left text-[13px] ${a.perigo ? "text-red-600 dark:text-red-400" : FC.ink} ${FC.hover} focus:outline-none focus-visible:bg-black/[0.04] dark:focus-visible:bg-white/[0.04]`}
         >
           <a.icone className="w-4 h-4 opacity-60 shrink-0" />
           {a.rotulo}

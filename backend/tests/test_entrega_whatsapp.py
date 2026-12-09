@@ -116,3 +116,64 @@ def test_conversa_do_numero_oficial(sessao):
 def test_outro_canal_nao_tem_tique(sessao):
     conv = SimpleNamespace(connector_kind="whatsapp", id=1, connector_id=9, external_id=WA)
     assert _rodar(ew.da_conversa(_Db(sessao), conv, [])) == {}
+
+
+# ─── a reação do painel não vira tique de outra mensagem (09/12/2026) ───────
+
+
+class _DbEscrita(_Db):
+    """`_Db` com o que `fora_do_casamento` usa: add, flush e begin_nested."""
+
+    def add(self, obj):
+        self.s.add(obj)
+
+    async def flush(self):
+        self.s.flush()
+
+    def begin_nested(self):
+        sessao = self.s
+
+        class _Ctx:
+            async def __aenter__(self):
+                self.t = sessao.begin_nested()
+                return self.t
+
+            async def __aexit__(self, tipo, *_a):
+                if tipo:
+                    self.t.rollback()
+                else:
+                    self.t.commit()
+                return False
+
+        return _Ctx()
+
+
+def test_status_da_reacao_que_ja_chegou_e_soltado_da_conversa(sessao):
+    conv = TaConversation(id=1, agent_id=26, connector_id=56, connector_kind="whatsapp_cloud", external_id=WA)
+    sessao.add(conv)
+    sessao.add(TaMessageLog(id=10, conversation_id=1, role="agent", content="nossa", created_at=s(0)))
+    sessao.add_all([
+        TaWaEnvioStatus(wamid="nossa", connector_id=56, destino=WA, status="read", ordem=3, criado_em=s(1)),
+        # o «enviada» da REAÇÃO chegou antes de separarmos: mais perto da hora, roubaria o tique
+        TaWaEnvioStatus(wamid="reacao", connector_id=56, destino=WA, status="sent", ordem=1, criado_em=s(0)),
+    ])
+    sessao.commit()
+    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), "reacao", 17))
+    sessao.commit()
+    linha = sessao.query(TaWaEnvioStatus).filter_by(wamid="reacao").one()
+    assert (linha.conversation_id, linha.connector_id, linha.destino) == (None, None, None)
+    msgs = sessao.query(TaMessageLog).all()
+    assert _rodar(ew.da_conversa(_Db(sessao), conv, msgs))[10]["entrega"] == "lida"
+
+
+def test_reacao_sem_status_ainda_ganha_linha_solta(sessao):
+    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), "reacao2", 17))
+    sessao.commit()
+    linha = sessao.query(TaWaEnvioStatus).filter_by(wamid="reacao2").one_or_none()
+    assert linha is not None and linha.tenant_id == 17 and linha.status == "accepted"
+    assert (linha.conversation_id, linha.connector_id, linha.destino) == (None, None, None)
+
+
+def test_reacao_sem_wamid_nao_faz_nada(sessao):
+    _rodar(ew.fora_do_casamento(_DbEscrita(sessao), None, 17))
+    assert sessao.query(TaWaEnvioStatus).count() == 0

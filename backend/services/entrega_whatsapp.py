@@ -205,3 +205,30 @@ async def da_conversa(db, conv, msgs) -> dict[int, dict]:
         )
     ).all()
     return casar(nossas, [(r[0], r[1], r[2], r[3], r[4]) for r in rows])
+
+
+async def fora_do_casamento(db, wamid: str | None, tenant_id: int | None) -> None:
+    """A REAÇÃO enviada pelo painel (09/12/2026) tem wamid próprio, e a Meta manda status dele.
+
+    O casamento acima é pela conversa + a hora: sem isto, o «enviada» (ou o «falhou») da reação grudava
+    na mensagem nossa mais próxima — o tique dela caía de «lida» para «enviada» e o «responder citando»
+    passava a citar a reação. A linha fica sem conversa, número e destino: o webhook só avança o
+    status (`registrar_status` não mexe nesses campos), e nenhum dos dois filtros a encontra mais.
+    Achado da revisão independente de 09/12."""
+    from sqlalchemy import update
+    from sqlalchemy.exc import IntegrityError
+
+    from models import TaWaEnvioStatus as S
+
+    if not wamid:
+        return
+    soltar = update(S).where(S.wamid == wamid).values(conversation_id=None, connector_id=None, destino=None)
+    r = await db.execute(soltar.execution_options(synchronize_session=False))
+    if (r.rowcount or 0) > 0:
+        return
+    try:
+        async with db.begin_nested():
+            db.add(S(wamid=wamid[:128], tenant_id=tenant_id, status="accepted", ordem=0))
+            await db.flush()
+    except IntegrityError:  # o webhook gravou no meio — solta a dele
+        await db.execute(soltar.execution_options(synchronize_session=False))

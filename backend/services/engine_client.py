@@ -119,6 +119,19 @@ async def send_edit(instance_id: str, api_key: str, *, chave: dict, texto: str) 
         raise EngineError(f"edição falhou: {r.status_code}", status=r.status_code, body=r.text[:200])
 
 
+async def send_revoke(instance_id: str, api_key: str, *, chave: dict) -> None:
+    """Apaga para todos (09/12/2026): o contato passa a ver «Esta mensagem foi apagada». O WhatsApp
+    só deixa apagar a mensagem que NÓS mandamos, e só por uns 2 dias — quem chama confere antes.
+
+    `chave` = {id, remoteJid, fromMe} da mensagem, como o WhatsApp a conhece."""
+    url = f"{settings.tier_whatsapp_engine_url}/v1/instances/{instance_id}/messages/revoke"
+    corpo = {"to": chave["remoteJid"], "messageKey": chave}
+    async with httpx.AsyncClient(timeout=15) as cli:
+        r = await cli.post(url, headers=_instance_headers(api_key), json=corpo)
+    if r.status_code >= 400:
+        raise EngineError(f"apagar falhou: {r.status_code}", status=r.status_code, body=r.text[:200])
+
+
 async def get_status(instance_id: str, api_key: str) -> dict:
     """Status atual + QR code (se aguardando pairing)."""
     url = f"{settings.tier_whatsapp_engine_url}/v1/instances/{instance_id}/status"

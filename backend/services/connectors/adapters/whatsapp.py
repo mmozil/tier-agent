@@ -78,6 +78,8 @@ class WhatsAppConnector:
                 # `mime` davam 422). Áudio só como bytes cai no `else` e sai
                 # como texto — melhor que 422 silencioso.
                 body = {"to": msg.external_chat_id, "mediaUrl": audio.url}
+                if msg.encaminhada:
+                    body["forwarded"] = True
                 r = await cli.post(f"{base}/audio", json=body, headers=headers)
             elif image:
                 # 🚨 O Engine espera `mediaUrl` (camelCase) — `image_url` levava
@@ -91,6 +93,8 @@ class WhatsAppConnector:
                 }
                 if quoted:
                     body["quoted"] = quoted
+                if msg.encaminhada:
+                    body["forwarded"] = True  # o contato vê «Encaminhada» (09/12/2026)
                 r = await cli.post(f"{base}/image", json=body, headers=headers)
             elif documento:
                 # Contrato: POST /messages/document {to, mediaUrl, fileName, mimeType?}.
@@ -105,11 +109,15 @@ class WhatsAppConnector:
                     body["mimeType"] = documento.mime
                 if quoted:
                     body["quoted"] = quoted
+                if msg.encaminhada:
+                    body["forwarded"] = True  # o contato vê «Encaminhada» (09/12/2026)
                 r = await cli.post(f"{base}/document", json=body, headers=headers)
             else:
                 body = {"to": msg.external_chat_id, "text": msg.content}
                 if quoted:
                     body["quoted"] = quoted
+                if msg.encaminhada:
+                    body["forwarded"] = True  # o contato vê «Encaminhada» (09/12/2026)
                 r = await cli.post(f"{base}/text", json=body, headers=headers)
 
         if r.status_code >= 400:

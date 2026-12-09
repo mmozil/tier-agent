@@ -46,6 +46,9 @@ class OutboundMessage:
     # 09/12/2026 — responder citando um balão: {"id", "remote_jid", "from_me", "texto"}
     # (a chave da mensagem citada no WhatsApp). Canal que não cita, ignora.
     responder_a: dict | None = None
+    # 09/12/2026 — encaminhar pelo painel: no QR o contato vê «Encaminhada» em cima do balão.
+    # O oficial não tem essa marca (a Meta não oferece); lá sai como mensagem nova.
+    encaminhada: bool = False
 
 
 @dataclass

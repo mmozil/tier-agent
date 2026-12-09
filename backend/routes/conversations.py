@@ -116,6 +116,10 @@ class MessageOut(BaseModel):
     # 09/12/2026 — responder citando: o balão que esta mensagem cita
     # {"wa_id", "texto", "message_id"?, "role"?, "member_id"?}
     citacao_json: dict | None = None
+    # 09/12/2026 — apagada para todos (o texto fica para a equipe) e encaminhada pelo painel
+    apagada_em: datetime | None = None
+    apagada_por: dict | None = None
+    encaminhada: bool | None = None
 
     model_config = {"from_attributes": True}
 
@@ -1883,18 +1887,41 @@ async def reagir_mensagem(
                 wa_id = None
         if not wa_id:
             raise HTTPException(
-                422, "Esta mensagem não pode receber reação: é antiga ou não chegou à pessoa. Reaja pelo celular."
+                422, "Esta mensagem não pode receber reação: é antiga ou não chegou à pessoa."
             )
+        # Fora da janela a Graph API responde 200 e a falha chega DEPOIS, pelo webhook — o painel
+        # mostraria a reação e a família nunca a veria (revisão de 09/12). Barrar antes de mandar.
+        agora = datetime.utcnow()
+        ultima_da_familia = (
+            await db.execute(
+                select(func.max(TaMessageLog.created_at)).where(
+                    TaMessageLog.conversation_id == conv.id, TaMessageLog.role == "user"
+                )
+            )
+        ).scalar()
+        if not ultima_da_familia or agora - ultima_da_familia > timedelta(hours=24):
+            raise HTTPException(
+                422, "Passaram mais de 24 h desde a última mensagem da família: a Meta não entrega a reação."
+            )
+        if msg.created_at and agora - msg.created_at > timedelta(days=30):
+            raise HTTPException(422, "A Meta só aceita reação em mensagem dos últimos 30 dias.")
+        from services import entrega_whatsapp
         from services.anexo_oficial import mensagem_de_erro
 
         impl = registry.get(conn.kind)
         cfg_cloud = ConnectorConfig(data=json.loads(decrypt(conn.config_json_enc)))
         try:
-            await impl.send_reaction(cfg_cloud, conv.external_id, wa_id, emoji)
+            resposta = await impl.send_reaction(cfg_cloud, conv.external_id, wa_id, emoji)
         except Exception as e:
             logger.exception("reação (oficial) falhou conv=%s msg=%s", conversation_id, message_id)
             status, texto_erro = mensagem_de_erro(getattr(e, "meta_code", None), getattr(e, "detalhe", None), str(e))
             raise HTTPException(status, texto_erro) from e
+        # A reação tem wamid próprio: o status dela não pode virar o tique (nem a chave) de outra mensagem.
+        try:
+            wamid_reacao = (((resposta or {}).get("messages") or [{}])[0] or {}).get("id")
+            await entrega_whatsapp.fora_do_casamento(db, wamid_reacao, user.tenant_id)
+        except Exception:  # noqa: BLE001 — a reação já foi; isto só protege os tiques
+            logger.warning("wamid da reação não separado conv=%s msg=%s", conv.id, msg.id, exc_info=True)
     else:
         if not msg.wa_message_id:
             raise HTTPException(422, "Esta mensagem é de antes das reações — reaja pelo celular")
@@ -1924,6 +1951,7 @@ async def reagir_mensagem(
 
 _LIMITE_DOWNLOAD = 64 * 1024 * 1024  # o maior anexo do WhatsApp é documento de 100 MB; acima disso, abrir pelo link
 _EXT_POR_TIPO = {"image": "jpg", "audio": "ogg", "video": "mp4", "sticker": "webp", "document": "bin"}
+_MIME_OK = re.compile(r"[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+")
 _NOME_POR_TIPO = {"image": "foto", "audio": "audio", "video": "video", "sticker": "figurinha", "document": "documento"}
 
 
@@ -1966,7 +1994,7 @@ async def baixar_anexo(
     from urllib.parse import urlparse
 
     import httpx
-    from fastapi.responses import Response
+    from fastapi.responses import StreamingResponse
 
     from core.config import get_settings
     from services import acesso_conversa
@@ -1990,28 +2018,53 @@ async def baixar_anexo(
         db, tenant_id=user.tenant_id, conversation_ids=[conv.id], member_id=user.member_id, papel=user.role,
         via="baixar_anexo",
     )
+    # Repassa em blocos (revisão de 09/12): juntar tudo na memória chegava a ~128 MB por download, e
+    # este servidor já caiu por memória. O tamanho é conferido ANTES pelo cabeçalho; sem ele, corta no teto.
+    cli = httpx.AsyncClient(timeout=60, follow_redirects=False)
     try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as cli, cli.stream("GET", url) as r:
-            if r.status_code != 200:
-                raise HTTPException(502, "O arquivo não está mais disponível no armazenamento")
-            partes, total = [], 0
+        r = await cli.send(cli.build_request("GET", url), stream=True)
+    except Exception as e:  # noqa: BLE001
+        await cli.aclose()
+        logger.warning("baixar anexo falhou conv=%s msg=%s: %s", conv.id, msg.id, e)
+        raise HTTPException(502, "Não foi possível buscar o arquivo agora. Tente de novo.") from e
+
+    async def _fechar() -> None:
+        await r.aclose()
+        await cli.aclose()
+
+    if r.status_code != 200:
+        await _fechar()
+        raise HTTPException(502, "O arquivo não está mais disponível no armazenamento")
+    try:
+        tamanho = int(r.headers.get("content-length") or 0)
+    except ValueError:
+        tamanho = 0
+    if tamanho > _LIMITE_DOWNLOAD:
+        await _fechar()
+        raise HTTPException(413, "Arquivo grande demais para baixar por aqui — abra pelo link")
+    tipo = (a.get("mime") or r.headers.get("content-type") or "").split(";")[0].strip()
+    if not _MIME_OK.fullmatch(tipo):  # o tipo vem do aparelho de quem mandou: cru, quebraria o cabeçalho
+        tipo = "application/octet-stream"
+
+    async def _blocos():
+        total = 0
+        try:
             async for bloco in r.aiter_bytes():
                 total += len(bloco)
                 if total > _LIMITE_DOWNLOAD:
-                    raise HTTPException(413, "Arquivo grande demais para baixar por aqui — abra pelo link")
-                partes.append(bloco)
-            tipo = (a.get("mime") or r.headers.get("content-type") or "application/octet-stream").split(";")[0]
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001
-        logger.warning("baixar anexo falhou conv=%s msg=%s: %s", conv.id, msg.id, e)
-        raise HTTPException(502, "Não foi possível buscar o arquivo agora. Tente de novo.") from e
+                    break
+                yield bloco
+        finally:
+            await _fechar()
+
+    from starlette.background import BackgroundTask
+
     nome = nome_para_baixar(a, msg.id, indice)
-    return Response(
-        content=b"".join(partes),
-        media_type=tipo,
-        headers={"Content-Disposition": _content_disposition(nome), "Cache-Control": "private, no-store"},
-    )
+    cabecalhos = {"Content-Disposition": _content_disposition(nome), "Cache-Control": "private, no-store"}
+    if tamanho:
+        cabecalhos["Content-Length"] = str(tamanho)
+    # O BackgroundTask fecha a conexão mesmo se quem baixa desistir antes do primeiro bloco.
+    return StreamingResponse(_blocos(), media_type=tipo, headers=cabecalhos, background=BackgroundTask(_fechar))
 
 
 # O WhatsApp aceita editar até 15 min depois do envio; a margem cobre o caminho até

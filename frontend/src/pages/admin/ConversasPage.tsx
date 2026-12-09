@@ -7,6 +7,7 @@ import {
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
   CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck, Reply, Pencil, Download,
+  Forward, Ban,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -22,10 +23,11 @@ import { EtiquetasDeMencao, ListaDeMencoes, MiniAvatar, useMencoes } from "@/com
 import { COR_FORA_DA_LISTA, SeletorDeEtiquetas, type Etiqueta } from "@/components/inbox/Etiquetas";
 import NumeroNaLateral, { tituloComNumero, type InfoNumero } from "@/components/inbox/NumeroNaLateral";
 import { MenuDaConversa, type AcaoDaConversa } from "@/components/inbox/MenuDaConversa";
+import EncaminharMensagem, { type DestinoDeEncaminhar, type ResultadoDeEncaminhar } from "@/components/inbox/EncaminharMensagem";
 import { usePresenca } from "@/lib/presenca";
 import { BordaArrastavel, useLarguraArrastavel } from "@/components/inbox/BordaArrastavel";
 import { BOTAO_COMPOSITOR, EmojiBotao, tempo, useGravadorVoz } from "@/components/inbox/Compositor";
-import { Button, btnPrimary, iconBtn, EmptyHint, SkeletonBar, FC, Select, campoCls, rotuloCls } from "@/components/ds/fc";
+import { Button, btnPrimary, iconBtn, EmptyHint, SkeletonBar, FC, Select, campoCls, rotuloCls, useConfirmar } from "@/components/ds/fc";
 
 /** Onde fica guardado «contato ao lado/por cima» escolhido pela pessoa (v2 desde 16/11/2026). */
 const CHAVE_CONTATO = "ta-conversas-contato-v2";
@@ -260,6 +262,21 @@ interface Message {
   entrega_erro?: string | null;
   /** 09/12/2026 — responder citando: o balão que esta mensagem cita. */
   citacao_json?: Citacao;
+  /** 09/12/2026 — «Apagar para todos»: o contato vê «mensagem apagada»; a equipe ainda vê o texto. */
+  apagada_em?: string | null;
+  apagada_por?: { member_id?: number | null; nome?: string | null; em?: string } | null;
+  /** 09/12/2026 — chegou aqui pelo «Encaminhar» do painel. */
+  encaminhada?: boolean | null;
+}
+
+/** O WhatsApp aceita apagar para todos até ~2 dias e 12 h; o corte do servidor é 48 h (`JANELA_APAGAR`). */
+const JANELA_APAGAR_MS = 48 * 3600 * 1000;
+
+function msDesde(iso: string | null | undefined): number {
+  if (!iso) return Number.POSITIVE_INFINITY;
+  const norm = /[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`;
+  const t = new Date(norm).getTime();
+  return Number.isFinite(t) ? Date.now() - t : Number.POSITIVE_INFINITY;
 }
 
 /** Tiques como no WhatsApp: ✓ enviada · ✓✓ entregue · ✓✓ azul lida · «Não entregue» com o motivo. */
@@ -927,6 +944,10 @@ export default function ConversasPage() {
   // `emojis`: aberto pelo «+» da barra de reação — já mostra a grade inteira de emojis.
   const [menuMsg, setMenuMsg] = useState<{ m: Message; x: number; y: number; selecao: string; emojis?: boolean } | null>(null);
   const fecharMenuMsg = useCallback(() => setMenuMsg(null), []);
+  // 09/12/2026 — «Encaminhar» (o modal) e a confirmação do «Apagar para todos».
+  const [encaminhando, setEncaminhando] = useState<Message | null>(null);
+  const fecharEncaminhar = useCallback(() => setEncaminhando(null), []);
+  const [confirmar, janelaConfirmar] = useConfirmar();
   // 02/12/2026 (o Augusto, «igual ao WhatsApp»): marcar várias como lidas — todas da lista, ou as escolhidas.
   const [menuLista, setMenuLista] = useState(false);
   const [selecionando, setSelecionando] = useState(false);
@@ -1787,7 +1808,7 @@ export default function ConversasPage() {
   /** Pode reagir pelo painel? Mensagem com chave do WhatsApp — no QR e, desde 09/12/2026, no oficial
    *  (a nossa mensagem lá não guarda a chave: o servidor acha pelo status de entrega, igual ao citar). */
   function podeReagir(m: Message) {
-    if (editandoId === m.id || m.role === "note" || m.role === "ligacao") return false;
+    if (editandoId === m.id || m.role === "note" || m.role === "ligacao" || m.apagada_em) return false;
     const canal = openConv?.connector_kind;
     if (canal === "whatsapp") return !!m.wa_message_id;
     if (canal !== "whatsapp_cloud") return false;
@@ -1835,12 +1856,83 @@ export default function ConversasPage() {
     }
   }
 
+  /** Apagar para todos — espelho de `motivo_para_nao_apagar` (o servidor confere de novo): só no QR, só a
+   *  mensagem que saiu deste número, até 48 h; a própria, ou a de qualquer um para dono e administrador. */
+  function podeApagar(m: Message) {
+    if (!openConv || openConv.connector_kind !== "whatsapp" || m.apagada_em || editandoId === m.id) return false;
+    if (m.role !== "agent" || !m.wa_message_id || !m.wa_from_me) return false;
+    if (!me?.ve_tudo && (!me?.member_id || m.member_id !== me.member_id)) return false;
+    return msDesde(m.created_at) <= JANELA_APAGAR_MS;
+  }
+
+  async function apagarParaTodos(m: Message) {
+    const conv = openConv;
+    if (!conv) return;
+    const sim = await confirmar({
+      titulo: "Apagar para todos?",
+      texto: "O contato passa a ver «Esta mensagem foi apagada». Aqui no painel a equipe continua vendo o que foi escrito, com quem apagou e quando.",
+      confirmar: "Apagar para todos",
+      perigo: true,
+    });
+    if (!sim) return;
+    try {
+      const { data } = await api.post<Message>(`/conversations/${conv.id}/mensagens/${m.id}/apagar`);
+      setMsgs((prev) => prev.map((x) => (x.id === m.id ? { ...x, ...data } : x)));
+      toast.success("Apagada para todos");
+    } catch (e: any) {
+      const d = e?.response?.data?.detail;
+      toast.error(typeof d === "string" ? d : "Não consegui apagar");
+    }
+  }
+
+  /** Encaminhar — o mesmo critério de `o_que_encaminhar`: texto de verdade ou arquivo que baixou. */
+  function podeEncaminhar(m: Message) {
+    if (!openConv || m.role === "note" || m.role === "ligacao" || m.apagada_em || editandoId === m.id) return false;
+    const texto = m.content && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(m.content.trim()) ? m.content.trim() : "";
+    return !!texto || anexosParaBaixar(m).length > 0;
+  }
+
+  function destinoDe(c: Conversation): DestinoDeEncaminhar {
+    const titulo = nomeDaConversa(c);
+    const tel = telefoneDaConversa(c);
+    return { id: c.id, titulo, subtitulo: [tel !== titulo ? tel : "", c.canal_rotulo || ""].filter(Boolean).join(" · ") };
+  }
+
+  const ehWhatsApp = (c: Conversation) => c.connector_kind === "whatsapp" || c.connector_kind === "whatsapp_cloud";
+
+  async function buscarDestinos(termo: string): Promise<DestinoDeEncaminhar[]> {
+    const { data } = await api.get<Conversation[]>("/conversations", { params: { busca: termo, limit: 30 } });
+    return (data || []).filter((c) => ehWhatsApp(c) && c.id !== openConv?.id).map(destinoDe);
+  }
+
+  async function encaminharPara(m: Message, ids: number[]): Promise<ResultadoDeEncaminhar[]> {
+    const conv = openConv;
+    if (!conv) return [];
+    try {
+      const { data } = await api.post<{ resultados: ResultadoDeEncaminhar[] }>(
+        `/conversations/${conv.id}/mensagens/${m.id}/encaminhar`,
+        { para: ids },
+      );
+      const ok = (data.resultados || []).filter((r) => r.ok);
+      if (ok.length === 1) toast.success(`Encaminhada para ${ok[0].nome || "a conversa"}`);
+      else if (ok.length > 1) toast.success(`Encaminhada para ${ok.length} conversas`);
+      return data.resultados || [];
+    } catch (e: any) {
+      const d = e?.response?.data?.detail;
+      toast.error(typeof d === "string" ? d : "Não consegui encaminhar");
+      throw e;
+    }
+  }
+
   /** O que o menu do balão oferece — só o que o sistema já faz com aquela mensagem, naquele canal. */
   function acoesDaMensagem(m: Message, selecao: string): AcaoDaConversa[] {
     const acoes: AcaoDaConversa[] = [];
     const texto = m.content && !/^\[(image|audio|video|document|sticker|file)\]$/i.test(m.content.trim()) ? m.content : "";
-    if (openConv && openConv.status !== "closed" && editandoId !== m.id && podeCitar(m, openConv.connector_kind)) {
+    if (openConv && openConv.status !== "closed" && editandoId !== m.id && !m.apagada_em && podeCitar(m, openConv.connector_kind)) {
       acoes.push({ chave: "responder", icone: Reply, rotulo: "Responder", fazer: () => citar(m) });
+    }
+    if (podeEncaminhar(m)) {
+      acoes.push({ chave: "encaminhar", icone: Forward, rotulo: "Encaminhar", fazer: () => setEncaminhando(m) });
     }
     if (selecao || texto) {
       acoes.push({
@@ -1864,12 +1956,15 @@ export default function ConversasPage() {
         fazer: () => void baixarAnexos(m),
       });
     }
-    if (openConv && editandoId !== m.id && podeEditarMensagem(m, me?.member_id)) {
+    if (openConv && editandoId !== m.id && !m.apagada_em && podeEditarMensagem(m, me?.member_id)) {
       acoes.push({ chave: "editar", icone: Pencil, rotulo: "Editar", fazer: () => setEditandoId(m.id) });
     }
     if (m.role === "assistant") {
       acoes.push({ chave: "ensinar", icone: GraduationCap, rotulo: "Ensinar o agente", fazer: () => openTeach(m) });
       acoes.push({ chave: "debug", icone: Search, rotulo: "Ver o prompt enviado à IA", fazer: () => abrirDebug(m) });
+    }
+    if (podeApagar(m)) {
+      acoes.push({ chave: "apagar", icone: Trash2, rotulo: "Apagar para todos", perigo: true, fazer: () => void apagarParaTodos(m) });
     }
     return acoes;
   }
@@ -3185,8 +3280,19 @@ export default function ConversasPage() {
                         const media = m.attachments_json || [];
                         const placeholder = !!m.content && /^\[(image|audio|video|document|sticker|file)\]$/i.test(m.content.trim());
                         const showText = m.content && !(placeholder && media.length > 0);
+                        const marcaCls = isAgent ? "text-white/75 dark:text-[#0c0e12]/65" : FC.sub;
                         return (
                           <>
+                            {m.apagada_em ? (
+                              <div className={`flex items-center gap-1 mb-1 text-[11px] font-medium ${marcaCls}`}>
+                                <Ban className="w-3 h-3" /> Apagada para todos · só a equipe vê
+                              </div>
+                            ) : m.encaminhada ? (
+                              <div className={`flex items-center gap-1 mb-0.5 text-[11px] italic ${marcaCls}`}>
+                                <Forward className="w-3 h-3" /> Encaminhada
+                              </div>
+                            ) : null}
+                            <div className={m.apagada_em ? "opacity-60" : undefined}>
                             {cit && (
                               <CitacaoNoBalao
                                 autor={autorDe(cit)}
@@ -3197,13 +3303,14 @@ export default function ConversasPage() {
                             )}
                             <MidiaDaMensagem midia={media} escuro={isAgent} />
                             {showText ? renderRich(m.content!) : !m.content && media.length === 0 ? <span className="opacity-60 italic">[sem texto]</span> : null}
+                            </div>
                           </>
                         );
                       })()}
-                      {openConv && editandoId !== m.id && podeEditarMensagem(m, me?.member_id) && (
+                      {openConv && editandoId !== m.id && !m.apagada_em && podeEditarMensagem(m, me?.member_id) && (
                         <BotaoEditar onClick={() => setEditandoId(m.id)} />
                       )}
-                      {openConv && openConv.status !== "closed" && editandoId !== m.id && podeCitar(m, openConv.connector_kind) && (
+                      {openConv && openConv.status !== "closed" && editandoId !== m.id && !m.apagada_em && podeCitar(m, openConv.connector_kind) && (
                         <BotaoResponder lado={lado} onClick={() => citar(m)} />
                       )}
                       {/* Reagir pelo painel: QR e oficial (09/12/2026). O «+» abre o menu já com todos os emojis. */}
@@ -3213,6 +3320,7 @@ export default function ConversasPage() {
                           atual={m.reacoes_json?.nosso?.emoji}
                           onReagir={(emoji) => reagir(m, emoji)}
                           onMais={(el) => {
+                            el.blur();
                             const r = el.getBoundingClientRect();
                             setMenuMsg({ m, x: r.left, y: r.bottom + 4, selecao: "", emojis: true });
                           }}
@@ -3224,6 +3332,11 @@ export default function ConversasPage() {
                       {isAgent ? <><User className="w-2.5 h-2.5" /> {(m.member_id && m.member_id !== me?.member_id && members.find((x) => x.id === m.member_id)?.nome) || "Você"}</> : isUser ? null : <><Bot className="w-2.5 h-2.5" /> IA</>}
                       {fmtTime(m.created_at) && <span>{isUser ? "" : "· "}{fmtTime(m.created_at)}</span>}
                       {m.editada_em && <span title="A mensagem foi editada">· Editada</span>}
+                      {m.apagada_em && (
+                        <span title="Apagada para todos pelo painel — o contato vê «Esta mensagem foi apagada»">
+                          · Apagada por {m.apagada_por?.nome || "alguém da equipe"} às {fmtTime(m.apagada_em)}
+                        </span>
+                      )}
                       {!isUser && <TiqueDeEntrega estado={m.entrega} erro={m.entrega_erro} />}
                       {!isUser && !isAgent && (
                         <>
@@ -3285,6 +3398,23 @@ export default function ConversasPage() {
               </div>,
               document.body,
             )}
+
+            {encaminhando && openConv && (
+              <EncaminharMensagem
+                trecho={(() => {
+                  const n = anexosParaBaixar(encaminhando).length;
+                  const arquivos = n === 1 ? "1 arquivo" : `${n} arquivos`;
+                  const t = trechoDoBalao(encaminhando.content, encaminhando.attachments_json);
+                  const temTexto = !!encaminhando.content && !/^\[[a-z_]+\]$/i.test(encaminhando.content.trim());
+                  return temTexto && n ? `${t} · ${arquivos}` : t || arquivos;
+                })()}
+                recentes={todas.filter((c) => ehWhatsApp(c) && c.id !== openConv.id).slice(0, 40).map(destinoDe)}
+                buscar={buscarDestinos}
+                onFechar={fecharEncaminhar}
+                onEnviar={(ids) => encaminharPara(encaminhando, ids)}
+              />
+            )}
+            {janelaConfirmar}
 
             {teach && createPortal(
               <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 backdrop-blur-sm px-4" onClick={() => !teaching && setTeach(null)}>

@@ -1107,6 +1107,8 @@ async def load_history(db: AsyncSession, conversation_id: int, limit: int = 80) 
                     ),
                 ),
                 TaMessageLog.content.isnot(None),
+                # 09/12/2026 — apagada para todos: o contato não vê mais; a IA também não deve ver
+                TaMessageLog.apagada_em.is_(None),
             )
             .order_by(TaMessageLog.id.desc())
             .limit(limit + 1)

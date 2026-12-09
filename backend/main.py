@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from core.config import get_settings
-from routes import acessos, agents, atividades, attention, auth, billing, canned_responses, connectors, containers, conversations, embedding_providers, features, health, integrations_pet, integrations_tier, internal, knowledge, ligacoes, llm, macros, mcp_server, metrics, notifications, playbooks, public_chat, reports, secops, skills, team, templates, tenants, tier_pay, tool_providers, webhooks, whatsapp_oficial
+from routes import acessos, agents, atividades, attention, auth, billing, canned_responses, connectors, containers, conversas_acoes, conversations, embedding_providers, features, health, integrations_pet, integrations_tier, internal, knowledge, ligacoes, llm, macros, mcp_server, metrics, notifications, playbooks, public_chat, reports, secops, skills, team, templates, tenants, tier_pay, tool_providers, webhooks, whatsapp_oficial
 
 settings = get_settings()
 
@@ -103,6 +103,7 @@ app.include_router(webhooks.router, prefix="/api/v1")
 app.include_router(playbooks.router, prefix="/api/v1")
 app.include_router(notifications.router, prefix="/api/v1")
 app.include_router(conversations.router, prefix="/api/v1")
+app.include_router(conversas_acoes.router, prefix="/api/v1")  # apagar e encaminhar (09/12/2026)
 app.include_router(ligacoes.router, prefix="/api/v1")
 app.include_router(integrations_pet.router, prefix="/api/v1")
 app.include_router(integrations_tier.router, prefix="/api/v1")
@@ -178,6 +179,11 @@ async def _ensure_message_content_column():
                 "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS edicoes_json JSONB",
                 # 09/12/2026: responder citando — o balão que a mensagem cita
                 "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS citacao_json JSONB",
+                # 09/12/2026: apagar para todos — quando e quem (o texto fica para a equipe)
+                "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS apagada_em TIMESTAMP",
+                "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS apagada_por JSONB",
+                # 09/12/2026: encaminhada pelo painel
+                "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS encaminhada BOOLEAN",
                 "ALTER TABLE ta_notification ADD COLUMN IF NOT EXISTS target_member_id INTEGER",
                 "ALTER TABLE ta_llm_provider ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 100",
                 "ALTER TABLE ta_agent ADD COLUMN IF NOT EXISTS avatar_url TEXT",

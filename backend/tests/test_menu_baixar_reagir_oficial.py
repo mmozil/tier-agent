@@ -17,7 +17,13 @@ from services.connectors.base import ConnectorConfig
 
 
 def _rodar(coro):
-    return asyncio.run(coro)
+    # Loop próprio, sem mexer no loop compartilhado: `asyncio.run` o zera no fim e derruba os testes
+    # que vêm depois e usam `get_event_loop()`.
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 # ── nome do arquivo ──────────────────────────────────────────────────────────
@@ -110,45 +116,100 @@ def test_indice_fora_da_lista_e_404(rota_baixar):
     assert e.value.status_code == 404
 
 
-def test_baixa_do_armazenamento_com_nome_e_sem_cache(rota_baixar, monkeypatch):
-    baixar, registros = rota_baixar([{"kind": "image", "mime": "image/jpeg", "url": "https://pub-tier.r2.dev/a.jpg"}])
+def _cliente_falso(monkeypatch, *, status=200, headers=None, blocos=(b"\xff\xd8", b"\xff\xd9")):
+    """`httpx.AsyncClient` de mentira no formato que a rota usa: `send(build_request(...), stream=True)`."""
+    estado = {"fechado_resp": False, "fechado_cli": False, "pedido": None}
 
     class _Resp:
-        status_code = 200
-        headers = {"content-type": "image/jpeg"}
+        status_code = status
+
+        def __init__(self):
+            self.headers = dict(headers or {"content-type": "image/jpeg"})
 
         async def aiter_bytes(self):
-            yield b"\xff\xd8"
-            yield b"\xff\xd9"
+            for b in blocos:
+                yield b
 
-    class _Stream:
-        async def __aenter__(self):
-            return _Resp()
-
-        async def __aexit__(self, *a):
-            return False
+        async def aclose(self):
+            estado["fechado_resp"] = True
 
     class _Cli:
         def __init__(self, **k):
             assert k.get("follow_redirects") is False  # redirecionamento levaria para fora do armazenamento
 
-        async def __aenter__(self):
-            return self
+        def build_request(self, metodo, url):
+            estado["pedido"] = (metodo, url)
+            return (metodo, url)
 
-        async def __aexit__(self, *a):
-            return False
+        async def send(self, _req, stream=False):
+            assert stream is True  # em blocos: nunca juntar o arquivo inteiro na memória
+            return _Resp()
 
-        def stream(self, metodo, url):
-            assert (metodo, url) == ("GET", "https://pub-tier.r2.dev/a.jpg")
-            return _Stream()
+        async def aclose(self):
+            estado["fechado_cli"] = True
 
     monkeypatch.setattr("httpx.AsyncClient", _Cli)
+    return estado
+
+
+def _consumir(resp):
+    async def _ler():
+        partes = [b async for b in resp.body_iterator]
+        if resp.background:
+            await resp.background()
+        return b"".join(partes)
+
+    return _rodar(_ler())
+
+
+def test_baixa_do_armazenamento_com_nome_e_sem_cache(rota_baixar, monkeypatch):
+    baixar, registros = rota_baixar([{"kind": "image", "mime": "image/jpeg", "url": "https://pub-tier.r2.dev/a.jpg"}])
+    estado = _cliente_falso(monkeypatch)
     r = _rodar(baixar(0))
-    assert r.body == b"\xff\xd8\xff\xd9"
+    assert estado["pedido"] == ("GET", "https://pub-tier.r2.dev/a.jpg")
+    assert _consumir(r) == b"\xff\xd8\xff\xd9"
     assert r.media_type == "image/jpeg"
     assert 'filename="foto-2.jpg"' in r.headers["content-disposition"]
     assert r.headers["cache-control"] == "private, no-store"
     assert registros and registros[0]["via"] == "baixar_anexo"
+    assert estado["fechado_resp"] and estado["fechado_cli"]  # a conexão fecha no fim da entrega
+
+
+def test_arquivo_grande_pelo_cabecalho_e_recusado_antes_de_baixar(rota_baixar, monkeypatch):
+    baixar, _ = rota_baixar([{"kind": "document", "url": "https://pub-tier.r2.dev/grande.pdf"}])
+    estado = _cliente_falso(monkeypatch, headers={"content-length": str(rotas._LIMITE_DOWNLOAD + 1)})
+    with pytest.raises(HTTPException) as e:
+        _rodar(baixar(0))
+    assert e.value.status_code == 413
+    assert estado["fechado_resp"] and estado["fechado_cli"]
+
+
+def test_armazenamento_sem_o_arquivo_vira_502_e_fecha(rota_baixar, monkeypatch):
+    baixar, _ = rota_baixar([{"kind": "image", "url": "https://pub-tier.r2.dev/sumiu.jpg"}])
+    estado = _cliente_falso(monkeypatch, status=404)
+    with pytest.raises(HTTPException) as e:
+        _rodar(baixar(0))
+    assert e.value.status_code == 502
+    assert estado["fechado_resp"] and estado["fechado_cli"]
+
+
+def test_mime_estranho_vira_octet_stream(rota_baixar, monkeypatch):
+    # o tipo vem do aparelho de quem mandou; quebra de linha no cabeçalho seria injeção
+    mime_ruim = "text/plain" + chr(13) + chr(10) + "X-Evil: 1"
+    baixar, _ = rota_baixar([{"kind": "document", "mime": mime_ruim, "url": "https://pub-tier.r2.dev/a"}])
+    _cliente_falso(monkeypatch)
+    r = _rodar(baixar(0))
+    assert r.media_type == "application/octet-stream"
+    _consumir(r)
+
+
+def test_sem_cabecalho_de_tamanho_corta_no_teto(rota_baixar, monkeypatch):
+    baixar, _ = rota_baixar([{"kind": "document", "url": "https://pub-tier.r2.dev/a.bin"}])
+    monkeypatch.setattr(rotas, "_LIMITE_DOWNLOAD", 3)
+    estado = _cliente_falso(monkeypatch, headers={}, blocos=(b"ab", b"cd", b"ef"))
+    r = _rodar(baixar(0))
+    assert _consumir(r) == b"ab"  # o segundo bloco já passaria do teto
+    assert estado["fechado_resp"] and estado["fechado_cli"]
 
 
 # ── reação no oficial ────────────────────────────────────────────────────────
@@ -221,3 +282,94 @@ def test_reacao_oficial_recusada_vira_erro_com_codigo_da_meta(monkeypatch):
     with pytest.raises(Exception) as e:
         _rodar(conn.send_reaction(_cloud_cfg(), "5511987654321", "wamid.ABC", "👍"))
     assert getattr(e.value, "meta_code", None) == 131047
+
+
+# ── janela da reação no oficial (revisão de 09/12) ──────────────────────────
+
+
+@pytest.fixture
+def rota_reagir(monkeypatch):
+    """Roda `reagir_mensagem` no número oficial sem banco: a última da família e a idade do balão são dados."""
+    from datetime import datetime, timedelta
+
+    def montar(*, horas_desde_familia, dias_do_balao=0):
+        agora = datetime.utcnow()
+        conv = SimpleNamespace(id=1, external_id="5511987654321")
+        conn = SimpleNamespace(kind="whatsapp_cloud", config_json_enc="x")
+        msg = SimpleNamespace(
+            id=2, conversation_id=1, role="user", wa_message_id="wamid.ALVO", reacoes_json=None,
+            created_at=agora - timedelta(days=dias_do_balao),
+        )
+        ultima = None if horas_desde_familia is None else agora - timedelta(hours=horas_desde_familia)
+
+        class _Res:
+            def scalar(self):
+                return ultima
+
+        class _Db:
+            commits = 0
+
+            async def get(self, _m, _i):
+                return msg
+
+            async def execute(self, *_a, **_k):
+                return _Res()
+
+            async def commit(self):
+                _Db.commits += 1
+
+        enviados, separados = [], []
+
+        class _Impl:
+            async def send_reaction(self, _cfg, to, wa_id, emoji):
+                enviados.append((to, wa_id, emoji))
+                return {"messages": [{"id": "wamid.REACAO"}]}
+
+        async def _canal(*_a, **_k):
+            return conv, conn, False
+
+        async def _fora(_db, wamid, tenant_id):
+            separados.append((wamid, tenant_id))
+
+        monkeypatch.setattr(rotas, "_canal_da_resposta", _canal)
+        monkeypatch.setattr(rotas, "decrypt", lambda _x: "{}")
+        monkeypatch.setattr(rotas.registry, "get", lambda _k: _Impl())
+        monkeypatch.setattr("services.entrega_whatsapp.fora_do_casamento", _fora)
+        user = SimpleNamespace(tenant_id=17, member_id=3, member_name="Ana", role="admin")
+        corpo = rotas.ReacaoIn(emoji="👍")
+        return (lambda: rotas.reagir_mensagem(1, 2, corpo, user=user, db=_Db())), enviados, separados, msg
+
+    return montar
+
+
+def test_reacao_oficial_fora_das_24h_nao_sai(rota_reagir):
+    reagir, enviados, _, _ = rota_reagir(horas_desde_familia=25)
+    with pytest.raises(HTTPException) as e:
+        _rodar(reagir())
+    assert e.value.status_code == 422 and "24 h" in e.value.detail
+    assert enviados == []  # nada foi mandado à Meta
+
+
+def test_reacao_oficial_sem_mensagem_da_familia_nao_sai(rota_reagir):
+    reagir, enviados, _, _ = rota_reagir(horas_desde_familia=None)
+    with pytest.raises(HTTPException) as e:
+        _rodar(reagir())
+    assert e.value.status_code == 422
+    assert enviados == []
+
+
+def test_reacao_oficial_em_balao_de_mais_de_30_dias_nao_sai(rota_reagir):
+    reagir, enviados, _, _ = rota_reagir(horas_desde_familia=1, dias_do_balao=31)
+    with pytest.raises(HTTPException) as e:
+        _rodar(reagir())
+    assert e.value.status_code == 422 and "30 dias" in e.value.detail
+    assert enviados == []
+
+
+def test_reacao_oficial_dentro_da_janela_sai_e_separa_o_wamid_da_reacao(rota_reagir):
+    reagir, enviados, separados, msg = rota_reagir(horas_desde_familia=2)
+    r = _rodar(reagir())
+    assert enviados == [("5511987654321", "wamid.ALVO", "👍")]
+    assert separados == [("wamid.REACAO", 17)]  # o status da reação não vira o tique de outra mensagem
+    assert r["reacoes"]["nosso"]["emoji"] == "👍"
+    assert msg.reacoes_json["nosso"]["nome"] == "Ana"

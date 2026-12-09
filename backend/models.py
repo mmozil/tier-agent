@@ -404,6 +404,12 @@ class TaMessageLog(Base):
     # 09/12/2026 — responder citando: o balão que esta mensagem cita
     # {"wa_id", "texto", "message_id"?, "quem"?} (services/citacao.py). Runtime DDL, nullable.
     citacao_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 09/12/2026 — «Apagar para todos» pelo painel: quando e quem (member_id; None = dono da conta).
+    # O texto NÃO some daqui: o contato vê «apagada», a equipe ainda vê o que foi dito. Runtime DDL.
+    apagada_em: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    apagada_por: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 09/12/2026 — saiu pelo «Encaminhar» do painel (o balão mostra «Encaminhada»). Runtime DDL.
+    encaminhada: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
 
 
