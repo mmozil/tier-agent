@@ -123,6 +123,41 @@ async def secops_alert(
     return {"ok": True, "id": row["id"] if row else None, "created": inserted}
 
 
+SAUDE_TOLERANCIA_S = 300
+
+
+def saude_autorizada(ts: str | None, assinatura: str | None, agora: float | None = None) -> bool:
+    """O vigia do servidor assina o horário (HMAC com o mesmo segredo do `/secops/alert`).
+    Horário fora de ±5 min = recusado: uma assinatura capturada não serve para sempre."""
+    import time as _time
+
+    if not ts or not assinatura:
+        return False
+    try:
+        t = int(ts)
+    except ValueError:
+        return False
+    if abs((agora if agora is not None else _time.time()) - t) > SAUDE_TOLERANCIA_S:
+        return False
+    return _verify_secops_signature(ts.encode(), assinatura)
+
+
+@router.get("/saude")
+async def secops_saude(
+    x_secops_ts: str | None = Header(default=None),
+    x_secops_signature: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """O que está errado agora (IA sem crédito/chave, envio falhando, número caído, IA calada), com
+    título e texto prontos. Lido a cada 5 min por `infra/secops/tier-agent-saude.py`, que avisa por
+    e-mail e WhatsApp (09/12/2026). Só leitura."""
+    if not saude_autorizada(x_secops_ts, x_secops_signature):
+        raise HTTPException(status_code=401, detail="assinatura inválida")
+    from services import saude
+
+    return await saude.problemas(db)
+
+
 @router.get("/incidents")
 async def list_incidents(
     status: str = "open",

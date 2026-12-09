@@ -733,6 +733,35 @@ async def _ensure_visto_equipe_column():
         logger.exception("coluna visto_equipe_em não foi criada (a lista segue sem «não lidas»)")
 
 
+async def _ensure_saude_table():
+    """Runtime DDL — saúde da IA e do envio (09/12/2026, services/saude.py). Tabela nova e pequena (uma
+    linha por provedor/número que já falhou), SEM chave estrangeira. Falhou: o atendimento segue; só o
+    aviso de falha fica sem estado."""
+    try:
+        from sqlalchemy import text as _sql_text
+
+        from core.db import db_context
+
+        async with db_context() as db:
+            await db.execute(_sql_text("SELECT pg_advisory_xact_lock(912092026)"))
+            await db.execute(
+                _sql_text(
+                    "CREATE TABLE IF NOT EXISTS ta_saude ("
+                    " chave VARCHAR(60) PRIMARY KEY,"
+                    " tenant_id INTEGER,"
+                    " tipo VARCHAR(20) NOT NULL,"
+                    " falhas INTEGER NOT NULL DEFAULT 0,"
+                    " primeira_falha_em TIMESTAMP,"
+                    " ultimo_erro_em TIMESTAMP,"
+                    " ultimo_ok_em TIMESTAMP,"
+                    " detalhe TEXT)"
+                )
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("tabela ta_saude não foi criada (o aviso de IA parada fica sem estado)")
+
+
 async def _ensure_conversa_fixada_table():
     """Runtime DDL — conversa fixada no topo, por pessoa (02/12/2026). Tabela nova e pequena, SEM chave
     estrangeira: criar não pede tranca em `ta_conversation` (que recebe escrita o tempo todo). A tranca de
@@ -862,6 +891,7 @@ async def startup():
     await _ensure_wa_preco_columns()
     await _ensure_visto_equipe_column()
     await _ensure_conversa_fixada_table()
+    await _ensure_saude_table()
     await _ensure_callback_tables()
     await _ensure_ligacao_table()
     from services import registro_atividade

@@ -1,0 +1,9 @@
+[Unit]
+Description=Tier Agent — vigia da IA e dos números (avisa por e-mail e WhatsApp)
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/tier-agent-saude.py
+TimeoutStartSec=240
+Nice=10

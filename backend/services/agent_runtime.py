@@ -2230,6 +2230,12 @@ async def handle_inbound_message(
                     await _asyncio.sleep(1.2)  # pausa natural entre balões
     except Exception as e:
         logger.exception("Falha enviando resposta agent=%s channel=%s", agent.id, connector_kind)
+        try:  # 09/12/2026 — resposta gerada que não sai vira aviso (services/saude.py)
+            from services import saude as _saude
+
+            _saude.falha(f"envio:{connector.id}", agent.tenant_id, "envio", f"{type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001
+            pass
         await _espelhar_no_crm(
             db, agent=agent, conv=conv, connector=connector, connector_kind=connector_kind,
             external_chat_id=external_chat_id, sender_name=sender_name, text_content=text_content,
@@ -2237,6 +2243,12 @@ async def handle_inbound_message(
         )
         return {"status": "send_error", "agent_id": agent.id, "error": str(e)}
     _cron.marca("envio")
+    try:
+        from services import saude as _saude
+
+        _saude.ok(f"envio:{connector.id}")
+    except Exception:  # noqa: BLE001
+        pass
 
     # Espelho em TEMPO REAL pro Hovio Pet (se o agente estiver conectado a um petshop).
     # Fire-and-forget — não bloqueia. O job periódico (60s) fica só como backstop.

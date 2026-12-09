@@ -689,11 +689,30 @@ async def _complete_with_fallback(p: TaLlmProvider, messages: list[dict], tools:
                 "timing llm-call %s/%s %.2fs msgs=%d prompt_chars=%d tools=%d",
                 prov, model, time.perf_counter() - _t0, len(messages), _chars, len(tools or []),
             )
+            _saude_llm(p, None)
             return data
         except Exception as e:  # noqa: BLE001
             last_err = e
             logger.warning("tier_engine: modelo %s/%s falhou (%s) — tentando fallback", prov, model, e)
+    _saude_llm(p, last_err)
     raise RuntimeError(f"tier_engine: todos os modelos falharam. Último erro: {last_err}")
+
+
+def _saude_llm(p: TaLlmProvider, erro: Exception | None) -> None:
+    """Grava a saúde do provedor para o vigia avisar (09/12/2026 — o crédito da CCDA acabou e a IA
+    ficou 5 dias calada sem ninguém saber). Fogo e esquece; nunca interfere na resposta."""
+    try:
+        from services import saude
+
+        pid = getattr(p, "id", None)
+        if not pid:
+            return
+        if erro is None:
+            saude.ok(f"llm:{pid}")
+        else:
+            saude.falha(f"llm:{pid}", getattr(p, "tenant_id", None), saude.classificar_erro_llm(erro), str(erro))
+    except Exception:  # noqa: BLE001
+        logger.debug("saude do provedor não registrada", exc_info=True)
 
 
 def _restaurar_pii(valor, mapping):
