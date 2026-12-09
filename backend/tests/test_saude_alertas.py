@@ -188,6 +188,14 @@ def test_ia_calada_avisa_com_a_espera():
     assert p["chave"] == "silencio_26" and "5 conversas" in p["titulo"] and "180 min" in p["corpo"]
 
 
+def test_silencio_com_causa_ja_avisada_fica_na_lista_sem_avisar():
+    """Sumir da lista = o vigia manda «Resolvido». Com a causa já avisada, o silêncio fica marcado."""
+    lista = saude.silencios_para_problemas([_sil(), _sil(agent_id=30, tenant_id=18)], {17})
+    por_chave = {p["chave"]: p for p in lista}
+    assert por_chave["silencio_26"].get("silenciar") is True
+    assert not por_chave["silencio_30"].get("silenciar")
+
+
 def test_conta_suspensa_diz_o_motivo():
     p = saude.problema_de_silencio(_sil(tenant_status="suspended"))
     assert "SUSPENSA" in p["corpo"]

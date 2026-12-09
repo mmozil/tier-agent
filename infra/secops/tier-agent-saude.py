@@ -64,7 +64,9 @@ def load_conf(path: str) -> dict:
 
 
 def hora_br(ts: float) -> str:
-    br = datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=-3)))
+    br = datetime.datetime.fromtimestamp(
+        ts, datetime.timezone(datetime.timedelta(hours=-3))
+    )
     return br.strftime("%d/%m %H:%M")
 
 
@@ -81,11 +83,24 @@ def duracao(seg: float) -> str:
 def consultar(segredo: str) -> tuple[bool, dict | str]:
     """Pergunta ao Agent pelo Traefik LOCAL (127.0.0.1): mede o Agent, não a rota da Cloudflare."""
     ts = str(int(time.time()))
-    assinatura = "sha256=" + hmac.new(segredo.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    assinatura = (
+        "sha256=" + hmac.new(segredo.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    )
     cmd = [
-        "curl", "-sS", "-k", "-m", "45", "--resolve", f"{HOST}:443:127.0.0.1",
-        "-H", f"X-Secops-Ts: {ts}", "-H", f"X-Secops-Signature: {assinatura}",
-        "-w", "\n%{http_code}", URL,
+        "curl",
+        "-sS",
+        "-k",
+        "-m",
+        "45",
+        "--resolve",
+        f"{HOST}:443:127.0.0.1",
+        "-H",
+        f"X-Secops-Ts: {ts}",
+        "-H",
+        f"X-Secops-Signature: {assinatura}",
+        "-w",
+        "\n%{http_code}",
+        URL,
     ]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -108,7 +123,12 @@ def avisar(titulo: str, corpo: str, sev: str, chave: str) -> bool:
         print(f"[SECO] enviaria ({sev}, {chave_alerta}): {titulo}\n{corpo}\n")
         return True
     try:
-        r = subprocess.run([ALERT, titulo, corpo, sev, chave_alerta], capture_output=True, text=True, timeout=90)
+        r = subprocess.run(
+            [ALERT, titulo, corpo, sev, chave_alerta],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
         if r.returncode != 0:
             log(f"envio falhou ({r.returncode}) {titulo}: {r.stderr.strip()[-200:]}")
             return False
@@ -142,6 +162,11 @@ def tratar(estado: dict, p: dict, agora: float) -> None:
     s["vezes"] += 1
     s["ausente"] = 0
     s["titulo"] = p["titulo"]
+    if p.get(
+        "silenciar"
+    ):  # a causa já foi avisada por outra chave: guarda, não repete, não resolve
+        estado[chave] = s
+        return
     confirmar = int(p.get("confirmar") or 1)
     realerta = int(p.get("realerta_min") or 180) * 60
     sev = p.get("severidade") or "alerta"
@@ -204,7 +229,9 @@ def main() -> int:
             },
             agora,
         )
-        salvar_estado(estado)  # os outros problemas ficam como estão: sem resposta não dá para resolvê-los
+        salvar_estado(
+            estado
+        )  # os outros problemas ficam como estão: sem resposta não dá para resolvê-los
         return 0
 
     problemas = {p["chave"]: p for p in dados.get("problemas") or []}
@@ -213,9 +240,16 @@ def main() -> int:
     for chave in [c for c in estado if c not in problemas]:
         resolver(estado, chave, agora)
     salvar_estado(estado)
-    log(f"ok: {len(problemas)} problema(s) · contagem={json.dumps(dados.get('contagem') or {})}")
+    log(
+        f"ok: {len(problemas)} problema(s) · contagem={json.dumps(dados.get('contagem') or {})}"
+    )
     if SECO:
-        print(json.dumps({"problemas": list(problemas), "contagem": dados.get("contagem")}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"problemas": list(problemas), "contagem": dados.get("contagem")},
+                ensure_ascii=False,
+            )
+        )
     return 0
 
 

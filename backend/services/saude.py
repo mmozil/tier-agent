@@ -333,6 +333,20 @@ def problema_de_silencio(a: dict) -> dict | None:
     }
 
 
+def silencios_para_problemas(silencios: list[dict], tenants_explicados: set) -> list[dict]:
+    """Silêncio de um tenant que JÁ tem a causa avisada (crédito, chave, envio…) continua na lista com
+    `silenciar`: o vigia guarda o estado sem avisar de novo. Tirar da lista faria o vigia ler «sumiu» e
+    mandar um «Resolvido» falso no minuto em que o 402 fosse gravado (visto no ensaio de 09/12)."""
+    out = []
+    for a in silencios:
+        p = problema_de_silencio(a)
+        if p:
+            if a.get("tenant_id") in tenants_explicados:
+                p["silenciar"] = True
+            out.append(p)
+    return out
+
+
 # ── leitura (banco + motor) ──────────────────────────────────────────────────────────────────
 
 
@@ -550,12 +564,7 @@ async def problemas(db) -> dict:
     try:
         silencios = await _silencios(db)
         contagem["agentes_com_espera"] = len(silencios)
-        for a in silencios:
-            if a["tenant_id"] in tenants_com_falha_de_ia:
-                continue  # a causa já foi avisada (crédito, chave, envio…): não repetir com outro nome
-            p = problema_de_silencio(a)
-            if p:
-                lista.append(p)
+        lista.extend(silencios_para_problemas(silencios, tenants_com_falha_de_ia))
     except Exception:  # noqa: BLE001
         logger.warning("saude: vigia de silêncio falhou", exc_info=True)
         contagem["silencio_erro"] = True
