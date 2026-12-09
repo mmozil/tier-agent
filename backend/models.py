@@ -401,6 +401,9 @@ class TaMessageLog(Base):
     # quem gere a conversa ainda vê o que foi dito antes. Runtime DDL, nullable.
     editada_em: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     edicoes_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # 09/12/2026 — responder citando: o balão que esta mensagem cita
+    # {"wa_id", "texto", "message_id"?, "quem"?} (services/citacao.py). Runtime DDL, nullable.
+    citacao_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
 
 

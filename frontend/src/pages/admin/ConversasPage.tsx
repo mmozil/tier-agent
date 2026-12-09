@@ -16,6 +16,7 @@ import MidiaDaMensagem, { linkificar, type Anexo } from "@/components/inbox/Midi
 import TarefasCrm from "@/components/inbox/TarefasCrm";
 import { BarraDeReacao, ChipsDeReacao, type Reacoes } from "@/components/inbox/Reacoes";
 import { BotaoEditar, EditorDoBalao, podeEditarMensagem } from "@/components/inbox/Edicao";
+import { BotaoResponder, CitacaoNoBalao, FaixaRespondendo, autorDaCitacao, podeCitar, trechoDoBalao, type Citacao } from "@/components/inbox/Citacao";
 import NovaConversa from "@/components/inbox/NovaConversa";
 import { EtiquetasDeMencao, ListaDeMencoes, MiniAvatar, useMencoes } from "@/components/inbox/Mencoes";
 import { COR_FORA_DA_LISTA, SeletorDeEtiquetas, type Etiqueta } from "@/components/inbox/Etiquetas";
@@ -238,6 +239,8 @@ interface Message {
   /** 13/11/2026 — número oficial: o que a Meta disse desta mensagem nossa (+ o motivo da falha). */
   entrega?: "enviada" | "entregue" | "lida" | "falhou" | null;
   entrega_erro?: string | null;
+  /** 09/12/2026 — responder citando: o balão que esta mensagem cita. */
+  citacao_json?: Citacao;
 }
 
 /** Tiques como no WhatsApp: ✓ enviada · ✓✓ entregue · ✓✓ azul lida · «Não entregue» com o motivo. */
@@ -863,6 +866,9 @@ export default function ConversasPage() {
   const [debugMsg, setDebugMsg] = useState<Record<string, any> | null>(null);
   const [replyText, setReplyText] = useState("");
   const [sending, setSending] = useState(false);
+  // 09/12/2026 — responder citando: o balão escolhido e o que pisca quando se clica na citação.
+  const [citando, setCitando] = useState<Message | null>(null);
+  const [destacada, setDestacada] = useState<number | null>(null);
   // Lista de etiquetas da conta (12/11/2026, padrão Chatwoot). Vazia = conta sem lista (texto livre).
   const [etiquetas, setEtiquetas] = useState<Etiqueta[]>([]);
   const etiquetaPorNome = new Map(etiquetas.map((e) => [e.nome, e]));
@@ -1511,6 +1517,7 @@ export default function ConversasPage() {
     marcarVisto(c.id);
     setNoteMode(false);
     setMentions([]);
+    setCitando(null);
     setLoadingMsgs(true);
     setMsgs([]);
     try {
@@ -1641,11 +1648,16 @@ export default function ConversasPage() {
       fd.append("arquivo", arquivo, nome);
       fd.append("content", legenda);
       fd.append("voz", voz ? "true" : "false");
+      // Áudio pelo QR o WhatsApp não cita: sai sem citação, e a faixa fica para a próxima mensagem.
+      const audioNoQr = (voz || (arquivo.type || "").startsWith("audio/")) && openConv.connector_kind === "whatsapp";
+      const cita = citando && !audioNoQr ? citando : null;
+      if (cita) fd.append("responder_a", String(cita.id));
       const { data } = await api.post<Message>(`/conversations/${convId}/reply-anexo`, fd, {
         headers: { "Content-Type": "multipart/form-data" },
         timeout: 120000,
       });
       setMsgs((prev) => [...prev, data]);
+      if (cita && abertaRef.current === convId) setCitando(null);
       if (!voz) {
         setReplyText("");
         setAnexo(null);
@@ -1690,17 +1702,47 @@ export default function ConversasPage() {
         setReplyText("");
         setMentions([]);
       } else {
-        const { data } = await api.post<Message>(`/conversations/${openConv.id}/reply`, { content: text });
+        const { data } = await api.post<Message>(`/conversations/${openConv.id}/reply`, {
+          content: text,
+          ...(citando ? { responder_a: citando.id } : {}),
+        });
         setMsgs((prev) => [...prev, data]);
         setReplyText("");
+        if (abertaRef.current === openConv.id) setCitando(null); // trocou de conversa no meio: não mexe na citação da outra
         marcarRespondida(openConv.id);
         buscarCapinha(openConv.id, text);
       }
-    } catch {
-      toast.error("Não foi possível enviar");
+    } catch (e: unknown) {
+      // A recusa da citação explica o que fazer (mensagem antiga, da IA…) — mostra o motivo.
+      const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      toast.error(typeof detail === "string" ? detail : "Não foi possível enviar");
     } finally {
       setSending(false);
     }
+  }
+
+  /** Quem disse o balão citado — o mesmo rótulo do rodapé do balão. */
+  function autorDe(c: { role?: string; member_id?: number | null } | null | undefined) {
+    return autorDaCitacao(c, {
+      contato: openConv ? nomeDaConversa(openConv) : null,
+      meuId: me?.member_id,
+      nomeDoMembro: (id) => members.find((x) => x.id === id)?.nome,
+    });
+  }
+
+  function citar(m: Message) {
+    setCitando(m);
+    setNoteMode(false);
+    requestAnimationFrame(() => taRef.current?.focus());
+  }
+
+  /** Clicar na citação leva até o balão original e o faz piscar. */
+  function irParaMensagem(id: number) {
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) return;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    setDestacada(id);
+    window.setTimeout(() => setDestacada((d) => (d === id ? null : d)), 1600);
   }
 
   async function saveAssign(convId: number, memberId: number | null) {
@@ -2932,10 +2974,13 @@ export default function ConversasPage() {
                   );
                 }
                 const lado = isUser ? "esquerda" : "direita";
+                const cit = m.citacao_json;
                 return (
-                  <div key={m.id} className={`flex flex-col ${isUser ? "items-start" : "items-end"}`}>
+                  <div key={m.id} id={`msg-${m.id}`} className={`flex flex-col ${isUser ? "items-start" : "items-end"}`}>
                     <div
-                      className={`group relative max-w-[78%] px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words shadow-[0_1px_1px_rgba(0,0,0,0.04)] ${
+                      className={`group relative max-w-[78%] px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words shadow-[0_1px_1px_rgba(0,0,0,0.04)] transition-shadow duration-500 ${
+                        destacada === m.id ? "ring-2 ring-[#003083]/40 dark:ring-[#8ab4ff]/50" : ""
+                      } ${
                         isUser
                           ? `rounded-2xl rounded-tl-md bg-white dark:bg-[#16191f] border ${FC.hair} ${FC.ink}`
                           : isAgent
@@ -2967,6 +3012,14 @@ export default function ConversasPage() {
                         const showText = m.content && !(placeholder && media.length > 0);
                         return (
                           <>
+                            {cit && (
+                              <CitacaoNoBalao
+                                autor={autorDe(cit)}
+                                texto={cit.texto}
+                                escuro={isAgent}
+                                onIr={cit.message_id && msgs.some((x) => x.id === cit.message_id) ? () => irParaMensagem(cit.message_id!) : undefined}
+                              />
+                            )}
                             <MidiaDaMensagem midia={media} escuro={isAgent} />
                             {showText ? renderRich(m.content!) : !m.content && media.length === 0 ? <span className="opacity-60 italic">[sem texto]</span> : null}
                           </>
@@ -2975,7 +3028,11 @@ export default function ConversasPage() {
                       {openConv && editandoId !== m.id && podeEditarMensagem(m, me?.member_id) && (
                         <BotaoEditar onClick={() => setEditandoId(m.id)} />
                       )}
-                      {m.wa_message_id && openConv && editandoId !== m.id && (
+                      {openConv && openConv.status !== "closed" && editandoId !== m.id && podeCitar(m, openConv.connector_kind) && (
+                        <BotaoResponder lado={lado} onClick={() => citar(m)} />
+                      )}
+                      {/* Reagir pelo painel ainda é só no QR — o oficial também guarda a chave agora (para citar). */}
+                      {m.wa_message_id && openConv && openConv.connector_kind === "whatsapp" && editandoId !== m.id && (
                         <BarraDeReacao
                           lado={lado}
                           atual={m.reacoes_json?.nosso?.emoji}
@@ -3162,6 +3219,13 @@ export default function ConversasPage() {
                   </div>
                 )}
                 <div className={`relative rounded-2xl border transition-shadow ${noteMode ? "border-amber-200 dark:border-amber-700/50 bg-amber-50/40 dark:bg-amber-900/10 focus-within:shadow-[0_0_0_2px_#f59e0b]" : `${FC.hair} bg-white dark:bg-[#14171c] focus-within:shadow-[0_0_0_2px_#003083] dark:focus-within:shadow-[0_0_0_2px_#5b9bff]`}`}>
+                  {citando && !noteMode && (
+                    <FaixaRespondendo
+                      autor={autorDe({ role: citando.role, member_id: citando.member_id })}
+                      texto={trechoDoBalao(citando.content, citando.attachments_json)}
+                      onFechar={() => setCitando(null)}
+                    />
+                  )}
                   {anexo && !noteMode && (
                     <div className="flex items-center gap-2.5 mx-3 mt-3 p-2 rounded-xl bg-[#262626]/[0.04] dark:bg-white/[0.05]">
                       {anexoPrevia ? (
@@ -3192,7 +3256,7 @@ export default function ConversasPage() {
                     onChange={(e) => { setReplyText(e.target.value); autoGrowTextarea(e.target); requestAnimationFrame(mencao.atualizar); }}
                     onClick={() => mencao.atualizar()}
                     onKeyUp={(e) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") mencao.atualizar(); }}
-                    onKeyDown={(e) => { if (mencao.teclado(e)) return; if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendReply(); } }}
+                    onKeyDown={(e) => { if (mencao.teclado(e)) return; if (e.key === "Escape" && citando) { e.preventDefault(); setCitando(null); return; } if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendReply(); } }}
                     rows={1}
                     placeholder={noteMode ? "Nota visível só pra equipe (não vai pro cliente)…" : "Responder ao cliente… (Enter envia, Shift+Enter quebra linha)"}
                     className="block w-full resize-none overflow-y-auto px-4 pt-3.5 pb-1 text-[13px] leading-relaxed bg-transparent outline-none text-[#262626] dark:text-[#e6e8eb] placeholder:text-[#262626]/40 dark:placeholder:text-[#6b7280]"

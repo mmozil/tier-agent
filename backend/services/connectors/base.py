@@ -43,6 +43,9 @@ class OutboundMessage:
     external_chat_id: str
     content: str
     attachments: list[ConnectorAttachment] = field(default_factory=list)
+    # 09/12/2026 — responder citando um balão: {"id", "remote_jid", "from_me", "texto"}
+    # (a chave da mensagem citada no WhatsApp). Canal que não cita, ignora.
+    responder_a: dict | None = None
 
 
 @dataclass

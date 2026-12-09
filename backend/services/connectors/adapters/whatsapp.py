@@ -20,6 +20,21 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+def quoted_do_engine(responder_a: dict | None) -> dict | None:
+    """Mensagem citada no formato do Engine (09/12/2026): a chave + o conteúdo.
+
+    O Baileys monta o quote nativo com a chave (`stanzaId`) e mostra o conteúdo que
+    vai em `message`. Guardamos só o texto da citada — mídia vai pelo rótulo
+    («📷 Foto»), que é o que o WhatsApp também desenha no quote."""
+    r = responder_a or {}
+    if not r.get("id"):
+        return None
+    return {
+        "key": {"id": str(r["id"]), "remoteJid": str(r.get("remote_jid") or ""), "fromMe": bool(r.get("from_me"))},
+        "message": {"conversation": str(r.get("texto") or "")},
+    }
+
+
 class WhatsAppConnector:
     kind = "whatsapp"
 
@@ -38,6 +53,8 @@ class WhatsAppConnector:
         # Documento (07/10/2026, clipe do inbox). O Engine não tem rota de vídeo:
         # vídeo vai como documento — chega como arquivo, não como vídeo na conversa.
         documento = next((a for a in msg.attachments if a.kind in ("document", "video") and a.url), None)
+        # Responder citando (09/12/2026): texto, imagem e documento. Áudio o Engine não cita.
+        quoted = quoted_do_engine(msg.responder_a)
 
         # O eco deste envio volta como `fromMe` — anotado ANTES de postar, senão o eco pode chegar
         # primeiro e ser gravado como fala do celular (ver services/eco_envio.py). O texto é o que o
@@ -72,6 +89,8 @@ class WhatsAppConnector:
                     "mediaUrl": image.url,
                     "caption": msg.content,
                 }
+                if quoted:
+                    body["quoted"] = quoted
                 r = await cli.post(f"{base}/image", json=body, headers=headers)
             elif documento:
                 # Contrato: POST /messages/document {to, mediaUrl, fileName, mimeType?}.
@@ -84,9 +103,13 @@ class WhatsAppConnector:
                 }
                 if documento.mime:
                     body["mimeType"] = documento.mime
+                if quoted:
+                    body["quoted"] = quoted
                 r = await cli.post(f"{base}/document", json=body, headers=headers)
             else:
                 body = {"to": msg.external_chat_id, "text": msg.content}
+                if quoted:
+                    body["quoted"] = quoted
                 r = await cli.post(f"{base}/text", json=body, headers=headers)
 
         if r.status_code >= 400:

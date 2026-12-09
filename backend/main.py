@@ -176,6 +176,8 @@ async def _ensure_message_content_column():
                 # 21/10/2026: edição de mensagem — quando foi editada e as versões anteriores
                 "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS editada_em TIMESTAMP",
                 "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS edicoes_json JSONB",
+                # 09/12/2026: responder citando — o balão que a mensagem cita
+                "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS citacao_json JSONB",
                 "ALTER TABLE ta_notification ADD COLUMN IF NOT EXISTS target_member_id INTEGER",
                 "ALTER TABLE ta_llm_provider ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 100",
                 "ALTER TABLE ta_agent ADD COLUMN IF NOT EXISTS avatar_url TEXT",

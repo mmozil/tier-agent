@@ -735,7 +735,9 @@ async def conversa_mensagens(
                 "quem": hc.quem_falou(m.role, nomes.get(m.member_id), agentes.get(por_id[m.conversation_id].agent_id)),
                 # 21/10/2026 — reação: o card mostra e deixa reagir (só mensagem com chave do WhatsApp)
                 "reacoes": m.reacoes_json or None,
-                "pode_reagir": bool(m.wa_message_id),
+                # 09/12/2026 — o oficial também guarda a chave agora (para citar), mas reagir
+                # pelo painel ainda é só no QR: sem isto o botão aparecia e dava 422.
+                "pode_reagir": bool(m.wa_message_id) and por_id[m.conversation_id].connector_kind == "whatsapp",
                 # 21/10/2026 — edição: a régua é a mesma da rota de editar (prazo de
                 # 15 min contado agora; a tela esconde o botão quando ele passa).
                 "pode_editar": membro_id is not None and motivo_para_nao_editar(m, membro_id) is None,

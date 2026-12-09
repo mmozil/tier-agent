@@ -248,6 +248,15 @@ async def whatsapp_engine_webhook(
 
     # A chave desta mensagem no WhatsApp — sem ela não se reage depois (21/10/2026).
     chave_wa = {"id": key.get("id"), "remote_jid": key.get("remoteJid"), "from_me": from_me}
+    # Responder citando (09/12/2026): o contato — ou a consultora pelo celular — respondeu em cima de um balão.
+    try:
+        from services.citacao import citacao_do_engine
+
+        _citacao = citacao_do_engine(msg)
+        if _citacao:
+            chave_wa["citacao"] = _citacao
+    except Exception:  # noqa: BLE001 — a citação é enfeite; a mensagem segue
+        logger.info("citacao do engine nao lida")
 
     # Edição (21/10/2026): `protocolMessage` de edição não é fala nova — troca o texto
     # do balão antigo. Antes caía como «mensagem vazia» e a edição sumia.
@@ -813,6 +822,16 @@ async def _baixar_midia_cloud(db, phone_number_id: str | None, midia: dict):
     return ConnectorAttachment(kind=kind, mime=mime, name=nome, erro="nao_baixada")
 
 
+def _citacao_da_meta(m: dict) -> dict | None:
+    """Citação da mensagem do oficial — nunca derruba o webhook (09/12/2026)."""
+    try:
+        from services.citacao import citacao_da_meta
+
+        return citacao_da_meta(m)
+    except Exception:  # noqa: BLE001 — a citação é enfeite; a mensagem segue
+        return None
+
+
 @_com_vaga
 async def _registrar_reacao_cloud(
     *, phone_number_id: str | None, from_id: str | None, alvo_id: str | None, emoji: str
@@ -878,6 +897,7 @@ async def _process_cloud_message_humanized(
     descadastro: bool = False,
     descadastro_de_botao: bool = False,
     origem_canal: dict | None = None,
+    citacao: dict | None = None,
 ) -> None:
     """Processa 1 mensagem inbound do WhatsApp Cloud com timing humano.
 
@@ -975,6 +995,15 @@ async def _process_cloud_message_humanized(
                         texto=text_content,
                     )
                     return
+
+            # A chave da mensagem no oficial (`wamid`) — sem ela não se responde citando
+            # (09/12/2026). Mesmo caminho do Engine: quem grava a mensagem do contato consome.
+            from services import wa_chave as _wa_chave
+
+            _wa_chave.definir(
+                {"id": mid, "remote_jid": from_id, "from_me": False, **({"citacao": citacao} if citacao else {})},
+                "user",
+            )
 
             # 3+4. gera e envia (latência do LLM = tempo de digitação percebido; se o agente
             #      tem «digitando» mínimo, o runtime completa o que faltar antes de enviar)
@@ -1125,6 +1154,7 @@ async def whatsapp_cloud_webhook(
                         descadastro_de_botao=de_botao,
                         # de qual anúncio a pessoa veio: vai para o CRM com a mensagem
                         origem_canal=sinal_do_referral(m),
+                        citacao=_citacao_da_meta(m),
                     )
                 )
                 _BG_TASKS.add(_task)

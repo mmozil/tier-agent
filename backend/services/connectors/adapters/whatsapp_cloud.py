@@ -137,6 +137,9 @@ class WhatsAppCloudConnector:
                 "type": "text",
                 "text": {"preview_url": previa, "body": msg.content or ""},
             }
+        # Responder citando (09/12/2026): a Meta monta o quote com a chave da citada.
+        if (msg.responder_a or {}).get("id"):
+            body["context"] = {"message_id": str(msg.responder_a["id"])}
 
         async with httpx.AsyncClient(timeout=30) as cli:
             r = await cli.post(url, json=body, headers=headers)

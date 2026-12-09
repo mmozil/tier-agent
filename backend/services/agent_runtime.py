@@ -926,6 +926,73 @@ async def ensure_conversation(
     return conv
 
 
+async def _nossa_mensagem_pelo_status(db: AsyncSession, conversation_id: int, wamid: str) -> TaMessageLog | None:
+    """No oficial, a mensagem que NÓS mandamos (IA, painel, modelo) não guarda o wamid — mas o
+    retorno de entrega da Meta guarda (`ta_wa_envio_status`). Achado o status, a mensagem é a nossa
+    mais perto daquela hora nesta conversa — a mesma regra dos tiques (services/entrega_whatsapp).
+    Medido em 09/12/2026: das 87 citações do oficial em 30 dias, 85 estão no status e 0 no histórico."""
+    from models import TaWaEnvioStatus
+    from services.entrega_whatsapp import FOLGA
+
+    quando = (
+        await db.execute(select(TaWaEnvioStatus.criado_em).where(TaWaEnvioStatus.wamid == wamid).limit(1))
+    ).scalar()
+    if not quando:
+        return None
+    candidatas = (
+        await db.execute(
+            select(TaMessageLog).where(
+                TaMessageLog.conversation_id == conversation_id,
+                TaMessageLog.role.in_(("agent", "assistant")),
+                TaMessageLog.created_at >= quando - FOLGA,
+                TaMessageLog.created_at <= quando + FOLGA,
+            )
+        )
+    ).scalars().all()
+    if not candidatas:
+        return None
+    return min(candidatas, key=lambda m: abs((m.created_at - quando).total_seconds()))
+
+
+async def _citacao_resolvida(db: AsyncSession, conversation_id: int, citacao: dict) -> dict | None:
+    """A citação com o balão do NOSSO histórico, quando ele está lá (09/12/2026).
+
+    O oficial (Meta) manda só a chave da citada, sem o texto — achando o balão, a tela
+    mostra o trecho e rola até ele. Falhar aqui nunca impede a mensagem de entrar."""
+    from services.citacao import trecho_do_balao
+
+    saida = {k: v for k, v in (citacao or {}).items() if v is not None}
+    if not saida.get("wa_id"):
+        return None
+    if not saida.get("texto"):
+        saida.pop("texto", None)
+    try:
+        # SAVEPOINT: um erro aqui não pode abortar a transação que grava a mensagem.
+        async with db.begin_nested():
+            alvo = (
+                await db.execute(
+                    select(TaMessageLog)
+                    .where(
+                        TaMessageLog.conversation_id == conversation_id,
+                        TaMessageLog.wa_message_id == saida["wa_id"],
+                    )
+                    .order_by(TaMessageLog.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if alvo is None:
+                alvo = await _nossa_mensagem_pelo_status(db, conversation_id, saida["wa_id"])
+        if alvo is not None:
+            saida["message_id"] = alvo.id
+            saida["role"] = alvo.role
+            if alvo.member_id:
+                saida["member_id"] = alvo.member_id
+            saida["texto"] = saida.get("texto") or trecho_do_balao(alvo.content, alvo.attachments_json) or None
+    except Exception:  # noqa: BLE001 — a citação é enfeite; a mensagem entra de qualquer jeito
+        logger.info("citacao nao resolvida conv=%s", conversation_id)
+    return saida
+
+
 async def log_message(
     db: AsyncSession,
     *,
@@ -969,6 +1036,9 @@ async def log_message(
         wa_remote_jid=(chave or {}).get("remote_jid"),
         wa_from_me=bool(chave.get("from_me")) if chave else None,
     )
+    # 09/12/2026 — a mensagem cita outro balão (contato respondendo em cima de uma mensagem).
+    if chave and chave.get("citacao"):
+        log.citacao_json = await _citacao_resolvida(db, conversation_id, chave["citacao"])
     db.add(log)
     # 16/11/2026 — o id volta para quem chamou: a rajada (services/rajada.py) compara «a minha mensagem»
     # com a última do cliente para saber se chegou outra depois.

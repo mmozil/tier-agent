@@ -113,6 +113,9 @@ class MessageOut(BaseModel):
     # 13/11/2026 — tiques do número oficial: enviada · entregue · lida · falhou (+ o motivo em português)
     entrega: str | None = None
     entrega_erro: str | None = None
+    # 09/12/2026 — responder citando: o balão que esta mensagem cita
+    # {"wa_id", "texto", "message_id"?, "role"?, "member_id"?}
+    citacao_json: dict | None = None
 
     model_config = {"from_attributes": True}
 
@@ -1463,6 +1466,42 @@ async def set_team(
 
 class ReplyIn(BaseModel):
     content: str
+    # 09/12/2026 — id (local) do balão que a resposta cita, como no WhatsApp
+    responder_a: int | None = None
+
+
+async def _citacao_para_envio(
+    db: AsyncSession, conv: TaConversation, conn, message_id: int
+) -> tuple[dict, dict]:
+    """(o que vai para o canal, o que fica gravado) para responder citando um balão.
+
+    O WhatsApp só cita com a chave da mensagem (`wa_message_id`): mensagem antiga, a da
+    IA e nota interna não têm — aí a recusa explica e a pessoa responde sem citar."""
+    from services.citacao import trecho_do_balao
+
+    if conn.kind not in ("whatsapp", "whatsapp_cloud"):
+        raise HTTPException(422, "Responder citando só existe no WhatsApp. Envie a mensagem sem citar.")
+    alvo = await db.get(TaMessageLog, message_id)
+    if not alvo or alvo.conversation_id != conv.id:
+        raise HTTPException(404, "A mensagem citada não está nesta conversa. Feche a citação e envie de novo.")
+    if alvo.role == "note" or not alvo.wa_message_id:
+        raise HTTPException(
+            422,
+            "Esta mensagem não pode ser citada: o WhatsApp não guardou a identificação dela "
+            "(é antiga ou foi enviada pela IA). Feche a citação e envie sem citar.",
+        )
+    trecho = trecho_do_balao(alvo.content, alvo.attachments_json)
+    para_o_canal = {
+        "id": alvo.wa_message_id,
+        "remote_jid": alvo.wa_remote_jid or conv.external_id,
+        "from_me": bool(alvo.wa_from_me),
+        "texto": trecho,
+    }
+    gravado = {
+        "wa_id": alvo.wa_message_id, "texto": trecho or None, "message_id": alvo.id,
+        "role": alvo.role, "member_id": alvo.member_id,
+    }
+    return para_o_canal, {k: v for k, v in gravado.items() if v is not None}
 
 
 async def _canal_da_resposta(db: AsyncSession, conversation_id: int, user: CurrentUser):
@@ -1500,6 +1539,7 @@ async def _gravar_resposta(
     enviado: set[str],
     enviado_em: datetime,
     anexos: list | None = None,
+    citacao: dict | None = None,
 ) -> TaMessageLog:
     """Grava a resposta humana (com QUEM respondeu) e atualiza a conversa.
 
@@ -1534,6 +1574,8 @@ async def _gravar_resposta(
         )
         db.add(msg)
         conv.msg_count += 1
+    if citacao:
+        msg.citacao_json = citacao
     if user.member_id and not conv.assigned_member_id:
         conv.assigned_member_id = user.member_id
         conv.assigned_to = user.member_name
@@ -1598,6 +1640,9 @@ async def reply_manual(
     if not content:
         raise HTTPException(422, "Mensagem vazia")
     conv, conn, registro = await _canal_da_resposta(db, conversation_id, user)
+    responder_a, citacao = (None, None)
+    if body.responder_a:
+        responder_a, citacao = await _citacao_para_envio(db, conv, conn, body.responder_a)
 
     from services.proactive import marcar_eco_do_envio
 
@@ -1610,7 +1655,9 @@ async def reply_manual(
     try:
         impl = registry.get(conv.connector_kind)
         cfg = ConnectorConfig(data=json.loads(decrypt(conn.config_json_enc)))
-        resultado = await impl.send(cfg, OutboundMessage(external_chat_id=conv.external_id, content=out_content))
+        resultado = await impl.send(
+            cfg, OutboundMessage(external_chat_id=conv.external_id, content=out_content, responder_a=responder_a)
+        )
     except Exception as e:
         logger.exception("reply manual falhou conv=%s", conversation_id)
         raise HTTPException(502, f"Falha ao enviar: {e}") from e
@@ -1618,7 +1665,7 @@ async def reply_manual(
 
     msg = await _gravar_resposta(
         db, conv, user, registro=registro, content=content,
-        enviado={content, out_content}, enviado_em=enviado_em,
+        enviado={content, out_content}, enviado_em=enviado_em, citacao=citacao,
     )
     await _guardar_chave_do_envio(db, msg, conv, conn, resultado)
     _agendar_capinha(msg.id, content)
@@ -1659,6 +1706,7 @@ async def reply_anexo(
     arquivo: UploadFile = File(...),
     content: str = Form(""),
     voz: bool = Form(False),
+    responder_a: int | None = Form(None),
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1679,6 +1727,9 @@ async def reply_anexo(
     if conn.kind not in ("whatsapp", "whatsapp_cloud"):
         raise HTTPException(422, "Anexo pelo painel só existe no WhatsApp")
     oficial = conn.kind == "whatsapp_cloud"
+    citado, citacao = (None, None)
+    if responder_a:
+        citado, citacao = await _citacao_para_envio(db, conv, conn, responder_a)
 
     dados = await arquivo.read(_LIMITE_ANEXO + 1)
     if not dados:
@@ -1737,6 +1788,10 @@ async def reply_anexo(
     impl = registry.get(conn.kind)
     cfg = ConnectorConfig(data=json.loads(decrypt(conn.config_json_enc)))
     junto = legenda_vai_junto(oficial, kind)
+    # Responder citando (09/12/2026): o áudio do QR o Engine não cita — aí sai sem citação,
+    # e o balão também não mostra uma citação que o contato não viu.
+    if citado and kind == "audio" and not oficial:
+        citado, citacao = None, None
     try:
         resultado = await impl.send(
             cfg,
@@ -1744,6 +1799,7 @@ async def reply_anexo(
                 external_chat_id=conv.external_id,
                 content=legenda_canal if junto else "",
                 attachments=[anexo],
+                responder_a=citado,
             ),
         )
     except Exception as e:
@@ -1767,6 +1823,7 @@ async def reply_anexo(
     msg = await _gravar_resposta(
         db, conv, user, registro=registro, content=texto,
         enviado={texto, legenda_canal}, enviado_em=enviado_em, anexos=anexos_para_log([anexo]),
+        citacao=citacao,
     )
     await _guardar_chave_do_envio(db, msg, conv, conn, resultado)
     if legenda:
