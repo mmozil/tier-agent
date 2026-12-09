@@ -20,7 +20,7 @@ Guia pra Claude Code trabalhar neste repositório.
 
 - Frontend Coolify UUID: `p88cwcwgs4kg84goow4s0w8w`
 - Backend Coolify UUID: `f4w8co800kcgog4w08ssww4k`
-- Disparar: `curl -X GET "https://coolify.tier.finance/api/v1/deploy?uuid=<UUID>&force=false" -H "Authorization: Bearer 5|claude-deploy-token-2026"`
+- Disparar: `curl -X POST "https://coolify.tier.finance/api/v1/deploy?uuid=<UUID>&force=false" -H "Authorization: Bearer 5|claude-deploy-token-2026"`
 - Poll: `GET /api/v1/deployments/<deployment_uuid>` (status → `finished`, ~60-105s)
 - **Pós-deploy frontend:** purgar Cloudflare (zona `319ce1723892e1a8dc2e372a1c11909c`, hosts `agent.tier.finance`).
 - Env vars no Coolify via API (`POST/PATCH /applications/{uuid}/envs`). Vite `VITE_*` precisa `is_buildtime=true`.
@@ -119,6 +119,40 @@ Inbox estilo Chatwoot com design Tier×Firecrawl (hairlines FC, claro+dark, full
 - **Z4 contato** (304px, colapsável): acordeão (Agente atribuído, Etiquetas, Macros, Informação, Conversas anteriores por telefone) + placeholders "em breve".
 - **Menções/Participantes**: backend `GET /conversations?view=mentions|participating` (`routes/conversations.py`) — Menções = `TaNotification(category="mention", target_member_id=eu)`; Participantes = atribuída a mim OU marcado. Front: `selectNav()` seta `view` + recarrega.
 - **Roadmap do que falta** (Prioridade, Time, Atributos, Anexos…): `.docs/conversas-chatwoot-checklist.md`.
+
+### Inbox igual ao WhatsApp (07/10/2026 — `1ea6b41` `2bc07c5` `6ef3284`, CCDA‑503…506)
+Pedido do CCDA: a atendente acha no inbox tudo o que tem no WhatsApp.
+- **Compositor**: emoji no cursor, **clipe** (foto/documento/vídeo ≤25 MB, aparece antes de enviar, o texto vai junto) e **microfone** (barra descartar · tempo · enviar). Componentes em `components/inbox/` (`MidiaDaMensagem.tsx`, `Compositor.tsx`). Rota `POST /conversations/{id}/reply-anexo` (multipart). Foto vai com legenda; documento/áudio mandam a legenda numa 2ª mensagem (o Engine não aceita legenda neles). Vídeo vai como documento (Engine sem rota de vídeo).
+- 🚨 **Áudio do navegador NÃO é mensagem de voz**: Chrome grava webm, Safari mp4; o WhatsApp só toca ogg/opus com `ptt`. `services/audio_whatsapp.py` converte com o **PyAV do faster-whisper** (sem ffmpeg na imagem) — testado no container de produção.
+- **Capinha do link** (`services/previa_link.py`): a RECEBIDA vem pronta na mensagem (`extendedTextMessage.title/description/jpegThumbnail` base64) → anexo `kind=link`. A ENVIADA pelo painel é montada pelo Agent em segundo plano lendo as tags `og:` (o eco do envio é descartado de propósito). Só sai para IP público, cada redirecionamento conferido. 🚨 Servidor na Alemanha: `httpx` cai na página de consentimento do Google → cookie `SOCS=CAI` só nos domínios Google; vídeo do YouTube pelo **oEmbed** (o `<title>` vem depois de 700 KB); sem `og:image`, o ícone do site.
+- **Mídia que não baixou** (Engine sem `mediaUrl`) entra no histórico com `erro="nao_baixada"` — antes sumia calada («mensagem vazia não vira turno»). Figurinha entra no registro; para a IA segue ignorada.
+- **«Assinar com o nome»** por número (`ta_connector.assinar_nome`, runtime DDL, `PUT /connectors/{id}/assinatura`, botão em Canais): resposta do painel sai com `*Nome:*` na frente. O inbox grava SEM o prefixo; as duas travas do eco comparam com e sem (`services/assinatura.py`).
+- **Automação do CRM pelo número escolhido**: `/internal/proactive-whatsapp` aceita `connector_id` (sai por aquele número, inclusive registro; carimba o eco; grava na conversa, abrindo se preciso; `model_used` = «Automação: …»). Sem o campo = o de sempre (primeiro número de agente ativo — pode ser o celular de uma consultora). `GET /integrations/tier/numeros-whatsapp` lista os números para o ERP. Publicar o Agent ANTES do ERP.
+- 🚨 **A chave R2 do Engine morreu em 11/06** e toda mídia sumia; trocada em 07/10 (motor `67fca69`). Reiniciar o container do Engine não relê o env do Coolify — só publicar.
+
+### Número oficial igual ao WhatsApp + inbox (12–13/11/2026 — pedidos do Marcos, CCDA)
+- **Reação** (`0c09e18`): no oficial virava a mensagem «[reaction]» e a IA respondia. Agora `_registrar_reacao_cloud` marca o balão (wamid; sem ele, a última mensagem nossa) e NÃO chama a IA.
+- **Mídia recebida no oficial** (`0c09e18`): foto/vídeo/documento/figurinha baixam com o token (`_baixar_midia_cloud`) → R2 `inbound/whatsapp-cloud`; falhou → anexo `nao_baixada`. Áudio segue o caminho da transcrição (Whisper local).
+- **Não lidas** (`61f5125`): `ta_conversation.visto_equipe_em` (runtime DDL `_ensure_visto_equipe_column`; na 1ª vez preenche tudo com `last_message_at`). Não lidas = msgs `role=user` depois disso (a IA não conta). `POST /conversations/{id}/visto` ao abrir e no poll de 10 s com a aba visível. Selo + pasta «Não lidas».
+- **Tiques** (`048c52a`, `services/entrega_whatsapp.py`): ✓ · ✓✓ · ✓✓ azul · «Não entregue — motivo». 🚨 A mensagem NOSSA no oficial **não guarda wamid** (0/409 medido): o elo com `ta_wa_envio_status` é conversa/destino + hora (até 2 min); vários balões = falha manda, senão o menos avançado. Só oficial.
+- **«Digitando» mínimo por agente** (`3830224`, `services/digitando.py`): `ta_runtime_param` (escopo agent, key `digitando_minimo`, segundos 0–15). Alvo = mín + até 2 s pelo tamanho ± 20% (≤1 s); só completa o que falta. Ligado só no agente 26 (5 s). Desligar: `DELETE FROM ta_runtime_param WHERE escopo='agent' AND escopo_id=26 AND key='digitando_minimo'`.
+- **Modelos** (`c3d9e30`, `d0ed36d`): a tela diz «Falta: …» sob o botão (nome / texto / exemplo de `{{n}}`); exemplo do texto = Nathalia.
+- **Ainda falta para paridade com o WhatsApp** (mapa de 13/11, leitura de código): janela de 24 h visível + modelo dentro da conversa · data nas mensagens · anexo/áudio pelo painel no OFICIAL (servidor devolve 422) · player do áudio recebido no oficial · ~~citação (ver e responder)~~ feita em 09/12 · aviso/som de mensagem nova · busca no conteúdo e além das 200 · oficial marca LIDA + «digitando» sozinho mesmo com humano (`webhooks.py`, `mark_read_and_typing`) · histórico carrega as 500 PRIMEIRAS mensagens (`conversation_detail`).
+
+### Menu do balão — citar, baixar, reagir, apagar, encaminhar, fixar (09/12/2026, APP‑716)
+Clique direito no balão abre um menu como o do WhatsApp (`components/inbox/MenuDaConversa.tsx`); link, mídia, campo de texto e **Shift** mantêm o menu do navegador. Commits `456975a` `17fbb03` `f6938fa` `8b0f4cc` `e2dc1a3` `67dbe49` `7b8899a` `712b225`.
+- **Responder citando** (`_citacao_para_envio`, `services/citacao.py`): QR manda `quoted`; oficial manda `context.message_id`. A mensagem NOSSA no oficial não guarda wamid → a chave vem do status de entrega (`entrega_whatsapp.wamid_da_nossa`). É o jeito de **corrigir no oficial** (a Meta não edita). Áudio no QR sai sem citação. Citação recebida fica em `ta_message_log.citacao_json`.
+- **Baixar** (`GET /conversations/{cid}/mensagens/{mid}/anexos/{i}`): o R2 público não manda CORS, então passa pelo servidor, em blocos (`send(stream=True)`), só do host do nosso armazenamento, sem redirecionamento, teto 64 MB. Passou do teto sem `content-length` → **interrompe** (arquivo cortado não pode parecer inteiro). Comprimido → sem `Content-Length`.
+- **Reagir no oficial**: só com a janela de 24 h aberta e balão ≤30 dias (senão 422). O wamid da reação sai do casamento dos tiques (`entrega_whatsapp.fora_do_casamento`: zera conversa e destino, **mantém o número** — o relatório do oficial conta por número).
+- **Apagar para todos** (`routes/conversas_acoes.py` + `services/apagar_mensagem.py`): só no **QR** (a Meta não apaga), só o que saiu do número, até **48 h**; atendente só a própria, dono/admin qualquer (`/team/me` → `ve_tudo`). Motor `POST /messages/revoke`. O texto **fica para a equipe** (`apagada_em`, `apagada_por`) e sai do contexto da IA (`agent_runtime`, `continuidade`). Apagada não se cita, edita nem reage.
+  - 🚨 **No QR só a FOTO leva legenda** (`anexo_oficial.legenda_vai_junto`): vídeo/documento/áudio com texto saem em **duas mensagens** e só guardamos a chave de uma → `saiu_em_varias_partes` **recusa** («pode ter chegado em mais de uma parte», apagar pelo celular). Documento com legenda vindo do celular é 1 mensagem só, mas não dá para distinguir — recusar é o lado seguro.
+  - 🚨 Contato que fala pelo **LID**: o `sendRevoke` do motor não tem o desvio de LID que o envio tem → deve falhar (corrigir no `tier-whatsapp-engine`).
+- **Encaminhar** (até 5 conversas de WhatsApp; `EncaminharMensagem.tsx`): sai pelo número de cada destino; QR mostra «Encaminhada» (`forwarded`), oficial chega como mensagem nova e **só com a janela de 24 h aberta**. Grava como fala de quem encaminhou → **pausa a IA e atribui o destino**, como responder (dito no rodapé da janela). Cada destino responde por si.
+  - Saiu uma parte e a seguinte falhou → grava o que saiu e devolve `parcial: true`; a tela mostra «Em parte» e **não deixa remarcar** (repetir duplicaria). Enviado mas não gravado também vira `parcial`.
+  - Áudio vai **sem o texto** (o texto dele é a transcrição da máquina). 🚨 No **oficial** o áudio RECEBIDO não vira anexo (só `audio_media_id` → transcrição no `content`): encaminhar manda a transcrição como texto; «[áudio não compreendido]» não se encaminha.
+  - Documento/vídeo sem nome ganha o nome do «Baixar» (`nome_para_baixar`).
+- **Fixar** (até 3 por conversa, a equipe vê, barra no topo) e **Favoritar** (por pessoa): `ta_mensagem_marcada` (PK `tipo, quem, message_id`; `quem` = `m<member>`/`u<user>` ou `equipe`), `services/mensagens_marcadas.py`, `GET /conversations/{cid}/marcadas` + `POST .../fixar|favorita {sim}`. Recarrega a cada 30 s com contador de versão (a consulta velha não apaga o pino recém-posto). Limite de 3 sem trava: duas pessoas ao mesmo tempo podem fazer 4.
+- **Não testado em aparelho** (QR e oficial), nem LID, nem se a Meta cobra a reação.
 
 ### Design do admin (`components/AdminLayout.tsx` + overrides em `index.css`)
 Nível Attio/Linear/Firecrawl. Sidebar: **jelly** (`.tier-jelly:hover` pop elástico, SEM `will-change` — senão o texto borra/perde ClearType), **scrollbar auto-hide** (`.sidebar-scroll`, só no hover), item **selecionado = só azul** (fundo cinza + jelly só no `:hover`), seções/linhas com spacing apertado. Ajustes feitos via CSS em `index.css` (não toca o `AdminLayout` quando há WIP de ícones untracked).
@@ -270,10 +304,22 @@ freios, handoff e inbox funcionam sem nada a mais.
   voz modula o ruído local; **ponteiro/dedo mexe a poeira** (repulsão+redemoinho, assenta ~1s).
   Validar mudança visual SEMPRE pela FORMA (raio da silhueta), não diff de pixel.
 
-### TTS — Kokoro self-hosted
+### TTS — Edge (principal) + Kokoro (reserva)
+🚨 **Medido em 22/10/2026:** `TTS_PROVIDER=edge,openai_compat` — a voz principal é o **Edge**
+(`TTS_EDGE_VOICE=pt-BR-ThalitaMultilingualNeural`, `edge-tts` **7.3.1**) desde 29/08; o Kokoro
+só assume se o Edge falhar. E o `kokoro-tts` está **PARADO desde 08/10** (memória do servidor):
+com o Edge fora, o Agent fica **sem voz**.
+- **22/10/2026 — o Edge caiu com 403** (`wss://speech.platform.bing.com`) na 7.2.8 e o Agent
+  ficou sem voz. Correção = subir o pino (`0570093`, 7.3.1). Já aconteceu no Echo antes; quando
+  voltar o 403, é a mesma coisa.
+- 🚨 **A Thalita ficou LENTA (22/10):** a Microsoft serve cada conexão quase em tempo real, e a
+  Multilingual é a pior — frase de 96 caracteres: **Thalita 9,7 s · Francisca 1,6 s** (a fala
+  dura 6,5 s). Na tela de voz é ~10 s de espera por frase. ⏸️ Trocar a voz é decisão do dono.
+
 Container `kokoro-tts` no servidor: **interno** (sem porta publicada), `--memory=5g --cpus=6`,
-`--restart unless-stopped`, rede `coolify`. Voz **`pf_dora`** (única feminina pt-BR dele).
-Env no backend: `TTS_PROVIDER=openai_compat`, `TTS_OPENAI_BASE_URL=http://kokoro-tts:8880`,
+rede `coolify`. Voz **`pf_dora`** (única feminina pt-BR dele). Religar:
+`docker update --restart unless-stopped kokoro-tts && docker start kokoro-tts`.
+Env no backend: `TTS_OPENAI_BASE_URL=http://kokoro-tts:8880`,
 `TTS_OPENAI_VOICE=pf_dora`. Três clientes plugáveis com a mesma assinatura em
 `services/voice/` (`openai_compat_client` / `minimax_client` / `elevenlabs_client`) e cascata
 de falha — saldo zerado num provedor não pode calar o agente.
@@ -369,6 +415,15 @@ as linhas reais do incidente.
 ⬜ **Fica de fundo (não resolvido):** a conversa continua se partindo no handoff, e o texto
 da cadência é **template fixo** que não lê a conversa. O certo é o **agente** escrever o
 follow-up (a cadência vira intenção: lembrar / oferecer ligação / encerrar).
+
+## Vigia de saúde da IA e dos números (09/12/2026, APP‑714)
+Nasceu do caso CCDA: a IA do oficial (agente 26) ficou 5 dias calada por falta de crédito no OpenRouter e quem avisou foi o cliente.
+- **No Agent**: `ta_saude` (boot) + `services/saude.py` classifica o erro do LLM (crédito 402 · chave 401/403 · limite 429 · modelo · provedor fora). `tier_engine` grava por provedor, `agent_runtime` por conector. `GET /api/v1/secops/saude` (HMAC do horário com `SECOPS_WEBHOOK_SECRET`, ±300 s) devolve a lista de problemas, cada um com `confirmar` (rodadas) e **`realerta_min`** (LLM: crédito/chave/modelo = 360 · envio = 180 · número caído = **720** · motor = 60 · IA calada = 180). 🚨 Agente com modelo próprio recebe cópia do provedor sem `id` → a cópia leva `_saude_pid`/`_saude_tenant` (`bee680d`), senão o 402 dele nunca vira aviso.
+- **IA calada** = ≥3 conversas esperando há 30 min dentro do horário, contando só o que chegou depois do último sinal de vida (resposta ou `vivo:<agent>`).
+- **No servidor** (fora do repo, fonte em `infra/secops/`): `/usr/local/sbin/tier-agent-saude.py` pelo `tier-agent-saude.timer` (5 min), estado em `/var/lib/tier-secops/agent-saude.json`, `--seco` testa sem enviar. «Resolvido» só depois de 2 rodadas sem o problema e só do que conseguiu conferir.
+- 🚨 **E-mail que precisa ser lido não leva o `alerts@`** (filtro pula a caixa de entrada; somar o marcelo@ no mesmo envio não resolve — o Gmail entrega 1 cópia). O vigia usa `AGENT_SAUDE_EMAIL_TO` via `ALERT_EMAIL_TO_OVERRIDE`.
+- **E-mail ao cliente** (`infra/secops/tier_agent_saude_cliente.py`, `8921ee8` + `9b6b499`): conta com `AGENT_SAUDE_CLIENTE_<tenant>=a@x,b@y` + `AGENT_SAUDE_CLIENTE_NOME_<tenant>` em `/etc/tier-secops/alert.conf` recebe junto com o dono (1º aviso e «Continua»), texto sem termo técnico no padrão Tier Empresas, via Resend (`nao-responda@tier.finance`, resposta ao dono). «Resolvido» só vai a quem recebeu o problema. Teste: `--teste-cliente 17 [--cc a@b]`. Ligado só para a CCDA (17).
+- WhatsApp dos alertas = número 11 94145-2082 (DevSecOps): morto até ler o QR; depois rodar `tier-secops-wa-sync.sh`.
 
 ## Arquitetura backend
 
