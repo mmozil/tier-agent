@@ -358,6 +358,26 @@ class TaConversaFixada(Base):
     fixada_em: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class TaMensagemMarcada(Base):
+    """Mensagem FIXADA no topo da conversa ou FAVORITADA (09/12/2026, menu do clique direito, «como no WhatsApp»).
+
+    - `fixada`: da conversa, para a equipe toda (`quem = "equipe"`), até 3 por conversa; guarda quem fixou.
+    - `favorita`: da PESSOA (`quem` = "m<member_id>" ou "u<user_id>", o mesmo de `conversa_fixada.quem`).
+    Só no painel — o contato não vê. Sem FK de propósito (criar não trava `ta_message_log` no boot); marca de
+    mensagem apagada do banco some na leitura. Runtime DDL (`main._ensure_mensagem_marcada_table`)."""
+
+    __tablename__ = "ta_mensagem_marcada"
+
+    tipo: Mapped[str] = mapped_column(String(10), primary_key=True)  # "fixada" | "favorita"
+    quem: Mapped[str] = mapped_column(String(40), primary_key=True)
+    message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    por: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    por_nome: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    marcada_em: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class TaMessageLog(Base):
     __tablename__ = "ta_message_log"
 

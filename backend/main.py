@@ -799,6 +799,42 @@ async def _ensure_conversa_fixada_table():
         logger.exception("tabela ta_conversa_fixada não foi criada (a lista segue sem conversas fixadas)")
 
 
+async def _ensure_mensagem_marcada_table():
+    """Runtime DDL — mensagem fixada no topo da conversa e favorita da pessoa (09/12/2026). Tabela nova, sem
+    FK: criar não pede tranca em `ta_message_log`. Mesma tranca de aviso do `_ensure_conversa_fixada_table`
+    (os 2 workers do uvicorn). Falhou: as conversas seguem, sem fixar nem favoritar."""
+    try:
+        from sqlalchemy import text as _sql_text
+
+        from core.db import db_context
+
+        async with db_context() as db:
+            await db.execute(_sql_text("SELECT pg_advisory_xact_lock(909122026)"))
+            await db.execute(
+                _sql_text(
+                    "CREATE TABLE IF NOT EXISTS ta_mensagem_marcada ("
+                    " tipo VARCHAR(10) NOT NULL,"
+                    " quem VARCHAR(40) NOT NULL,"
+                    " message_id INTEGER NOT NULL,"
+                    " conversation_id INTEGER NOT NULL,"
+                    " tenant_id INTEGER NOT NULL,"
+                    " por VARCHAR(40),"
+                    " por_nome VARCHAR(120),"
+                    " marcada_em TIMESTAMP NOT NULL DEFAULT NOW(),"
+                    " PRIMARY KEY (tipo, quem, message_id))"
+                )
+            )
+            await db.execute(
+                _sql_text(
+                    "CREATE INDEX IF NOT EXISTS ix_ta_mensagem_marcada_conversation_id"
+                    " ON ta_mensagem_marcada (conversation_id)"
+                )
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("tabela ta_mensagem_marcada não foi criada (as conversas seguem sem fixar/favoritar)")
+
+
 async def _ensure_wa_preco_columns():
     """Runtime DDL — cobrança da Meta por mensagem em `ta_wa_envio_status` (12/11/2026).
 
@@ -899,6 +935,7 @@ async def startup():
     await _ensure_wa_preco_columns()
     await _ensure_visto_equipe_column()
     await _ensure_conversa_fixada_table()
+    await _ensure_mensagem_marcada_table()
     await _ensure_saude_table()
     await _ensure_callback_tables()
     await _ensure_ligacao_table()

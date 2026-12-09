@@ -1,4 +1,5 @@
-"""Ações do menu do balão que mudam o que o contato vê (09/12/2026): «Apagar para todos» e «Encaminhar».
+"""Ações do menu do balão (09/12/2026): «Apagar para todos» e «Encaminhar», que mudam o que o contato vê,
+e «Fixar» e «Favoritar», que ficam só no painel.
 
 Ficam fora de `routes/conversations.py` (que já passa de 2 mil linhas), com o mesmo prefixo. As regras
 de quem pode o quê vêm das mesmas funções da resposta: quem não enxerga a conversa não apaga nem
@@ -27,6 +28,7 @@ from routes.conversations import (
     _guardar_chave_do_envio,
 )
 from services import engine_client
+from services import mensagens_marcadas as mensagens_marcadas_service
 from services.apagar_mensagem import motivo_para_nao_apagar, quem_apagou
 from services.connectors import registry
 from services.connectors.base import ConnectorAttachment, ConnectorConfig, OutboundMessage
@@ -215,3 +217,64 @@ async def encaminhar_mensagem(
             logger.exception("encaminhar falhou origem=%s msg=%s destino=%s", conversation_id, message_id, destino)
             resultados.append({"conversa": destino, "ok": False, "erro": "Não foi possível enviar agora"})
     return {"resultados": resultados}
+
+
+# ── fixar e favoritar (09/12/2026) — só no painel ────────────────────────────
+
+
+class MarcaIn(BaseModel):
+    sim: bool = True  # False = desafixar / tirar dos favoritos
+
+
+async def _mensagem_marcavel(db: AsyncSession, conversation_id: int, message_id: int, user: CurrentUser):
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    msg = await db.get(TaMessageLog, message_id)
+    if not msg or msg.conversation_id != conv.id:
+        raise HTTPException(404, "Mensagem não encontrada nesta conversa")
+    return conv, msg
+
+
+@router.get("/{conversation_id}/marcadas", response_model=dict)
+async def mensagens_marcadas(
+    conversation_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """As mensagens fixadas no topo desta conversa (da equipe) e as favoritas de quem está vendo."""
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    return await mensagens_marcadas_service.da_conversa(db, user, conv.id)
+
+
+@router.post("/{conversation_id}/mensagens/{message_id}/fixar", response_model=dict)
+async def fixar_mensagem(
+    conversation_id: int,
+    message_id: int,
+    body: MarcaIn,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fixa (ou desafixa) a mensagem no topo da conversa, para a equipe toda. Até 3 por conversa."""
+    conv, msg = await _mensagem_marcavel(db, conversation_id, message_id, user)
+    try:
+        await mensagens_marcadas_service.fixar(db, user, msg, body.sim)
+    except mensagens_marcadas_service.LimiteDeFixadas as e:
+        raise HTTPException(
+            409,
+            f"Esta conversa já tem {mensagens_marcadas_service.MAX_FIXADAS} mensagens fixadas. "
+            "Desafixe uma (no topo da conversa) para fixar esta.",
+        ) from e
+    return await mensagens_marcadas_service.da_conversa(db, user, conv.id)
+
+
+@router.post("/{conversation_id}/mensagens/{message_id}/favorita", response_model=dict)
+async def favoritar_mensagem(
+    conversation_id: int,
+    message_id: int,
+    body: MarcaIn,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Marca (ou desmarca) a mensagem como favorita DESTA pessoa — os colegas não veem a estrela."""
+    conv, msg = await _mensagem_marcavel(db, conversation_id, message_id, user)
+    await mensagens_marcadas_service.favoritar(db, user, msg, body.sim)
+    return await mensagens_marcadas_service.da_conversa(db, user, conv.id)

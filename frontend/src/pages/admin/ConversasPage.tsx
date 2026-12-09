@@ -7,7 +7,7 @@ import {
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
   CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck, Reply, Pencil, Download,
-  Forward, Ban,
+  Forward, Ban, Star, StarOff,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -271,6 +271,11 @@ interface Message {
 
 /** O WhatsApp aceita apagar para todos até ~2 dias e 12 h; o corte do servidor é 48 h (`JANELA_APAGAR`). */
 const JANELA_APAGAR_MS = 48 * 3600 * 1000;
+
+/** 09/12/2026 — fixadas no topo da conversa (da equipe) e favoritas (de quem está vendo). Só no painel. */
+type Fixada = { message_id: number; trecho: string; role: string; por_nome?: string | null; marcada_em?: string | null };
+type Marcadas = { favoritas: number[]; fixadas: Fixada[] };
+const SEM_MARCAS: Marcadas = { favoritas: [], fixadas: [] };
 
 function msDesde(iso: string | null | undefined): number {
   if (!iso) return Number.POSITIVE_INFINITY;
@@ -887,6 +892,8 @@ export default function ConversasPage() {
   const [openId, setOpenId] = useState<number | null>(null);
   const [macros, setMacros] = useState<{ id: number; name: string }[]>([]);
   const [msgs, setMsgs] = useState<Message[]>([]);
+  // uma vez por lista (não por balão): decide se o oficial ainda aceita texto livre e reação
+  const janelaOficialFechada = useMemo(() => janelaFechada(msgs), [msgs]);
   // Balão sendo editado agora (21/10/2026). Um só por vez, como no WhatsApp.
   const [editandoId, setEditandoId] = useState<number | null>(null);
   useEffect(() => setEditandoId(null), [openId]);
@@ -1805,6 +1812,49 @@ export default function ConversasPage() {
     }
   }
 
+  // Fixadas e favoritas da conversa aberta: carregam ao abrir e a cada 30 s (o pino que um colega põe aparece sozinho).
+  const [marcadas, setMarcadas] = useState<Marcadas>(SEM_MARCAS);
+  const idAberta = openConv?.id;
+  useEffect(() => {
+    setMarcadas(SEM_MARCAS);
+    if (!idAberta) return;
+    let vale = true;
+    const carregar = () =>
+      api
+        .get<Marcadas>(`/conversations/${idAberta}/marcadas`)
+        .then(({ data }) => {
+          if (vale) setMarcadas(data || SEM_MARCAS);
+        })
+        .catch(() => {});
+    carregar();
+    const t = window.setInterval(carregar, 30_000);
+    return () => {
+      vale = false;
+      window.clearInterval(t);
+    };
+  }, [idAberta]);
+
+  async function marcar(messageId: number, tipo: "fixar" | "favorita", sim: boolean) {
+    const conv = openConv;
+    if (!conv) return;
+    try {
+      const { data } = await api.post<Marcadas>(`/conversations/${conv.id}/mensagens/${messageId}/${tipo}`, { sim });
+      if (abertaRef.current === conv.id) setMarcadas(data || SEM_MARCAS);
+      toast.success(
+        tipo === "fixar" ? (sim ? "Fixada no topo da conversa" : "Desafixada") : sim ? "Adicionada às favoritas" : "Tirada das favoritas",
+      );
+    } catch (e: any) {
+      const d = e?.response?.data?.detail;
+      toast.error(typeof d === "string" ? d : "Não consegui salvar");
+    }
+  }
+
+  /** Clicar na fixada leva até ela; se é antiga e não está carregada na tela, avisa em vez de não fazer nada. */
+  function irParaFixada(id: number) {
+    if (document.getElementById(`msg-${id}`)) irParaMensagem(id);
+    else toast("Essa mensagem é antiga e não está carregada aqui. Role a conversa para cima.");
+  }
+
   /** Pode reagir pelo painel? Mensagem com chave do WhatsApp — no QR e, desde 09/12/2026, no oficial
    *  (a nossa mensagem lá não guarda a chave: o servidor acha pelo status de entrega, igual ao citar). */
   function podeReagir(m: Message) {
@@ -1812,6 +1862,8 @@ export default function ConversasPage() {
     const canal = openConv?.connector_kind;
     if (canal === "whatsapp") return !!m.wa_message_id;
     if (canal !== "whatsapp_cloud") return false;
+    // a Meta só entrega reação com a janela de 24 h aberta e em mensagem de até 30 dias (o servidor também barra)
+    if (janelaOficialFechada || msDesde(m.created_at) > 30 * 24 * 3600 * 1000) return false;
     if (m.wa_message_id) return true;
     return (m.role === "agent" || m.role === "assistant") && ["enviada", "entregue", "lida"].includes(m.entrega || "");
   }
@@ -1895,7 +1947,9 @@ export default function ConversasPage() {
   function destinoDe(c: Conversation): DestinoDeEncaminhar {
     const titulo = nomeDaConversa(c);
     const tel = telefoneDaConversa(c);
-    return { id: c.id, titulo, subtitulo: [tel !== titulo ? tel : "", c.canal_rotulo || ""].filter(Boolean).join(" · ") };
+    // o rótulo do número às vezes é só dígitos («5511969882166»): formata igual ao telefone do contato
+    const numero = /^\d{10,}$/.test(c.canal_rotulo || "") ? fmtPhone(c.canal_rotulo!) : c.canal_rotulo || "";
+    return { id: c.id, titulo, subtitulo: [tel !== titulo ? tel : "", numero ? `pelo ${numero}` : ""].filter(Boolean).join(" · ") };
   }
 
   const ehWhatsApp = (c: Conversation) => c.connector_kind === "whatsapp" || c.connector_kind === "whatsapp_cloud";
@@ -1954,6 +2008,17 @@ export default function ConversasPage() {
         icone: Download,
         rotulo: arquivos > 1 ? `Baixar ${arquivos} arquivos` : "Baixar",
         fazer: () => void baixarAnexos(m),
+      });
+    }
+    if (openConv && m.role !== "ligacao" && editandoId !== m.id) {
+      const fixada = marcadas.fixadas.some((f) => f.message_id === m.id);
+      const favorita = marcadas.favoritas.includes(m.id);
+      acoes.push({ chave: "fixar", icone: fixada ? PinOff : Pin, rotulo: fixada ? "Desafixar" : "Fixar", fazer: () => void marcar(m.id, "fixar", !fixada) });
+      acoes.push({
+        chave: "favorita",
+        icone: favorita ? StarOff : Star,
+        rotulo: favorita ? "Tirar dos favoritos" : "Favoritar",
+        fazer: () => void marcar(m.id, "favorita", !favorita),
       });
     }
     if (openConv && editandoId !== m.id && !m.apagada_em && podeEditarMensagem(m, me?.member_id)) {
@@ -3156,6 +3221,34 @@ export default function ConversasPage() {
               </div>
             )}
 
+            {marcadas.fixadas.length > 0 && (
+              <div className={`shrink-0 border-b ${FC.hair} px-5 py-1`}>
+                {marcadas.fixadas.map((f) => (
+                  <div key={f.message_id} className="flex items-center gap-2 h-7">
+                    <Pin className={`w-3 h-3 shrink-0 ${FC.mut}`} />
+                    <button
+                      type="button"
+                      onClick={() => irParaFixada(f.message_id)}
+                      className={`min-w-0 flex-1 text-left text-[12px] truncate ${FC.ink} hover:underline`}
+                      title="Ir até a mensagem"
+                    >
+                      {f.trecho || "Mensagem"}
+                    </button>
+                    {f.por_nome && <span className={`shrink-0 text-[11px] ${FC.mut}`}>fixada por {f.por_nome}</span>}
+                    <button
+                      type="button"
+                      onClick={() => void marcar(f.message_id, "fixar", false)}
+                      className={`shrink-0 w-6 h-6 inline-flex items-center justify-center rounded-md ${FC.dim} ${FC.hover}`}
+                      title="Desafixar"
+                      aria-label="Desafixar"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div
               ref={areaMsgsRef}
               className="flex-1 overflow-y-auto sidebar-scroll px-5 py-5 space-y-3 min-h-0"
@@ -3332,6 +3425,12 @@ export default function ConversasPage() {
                       {isAgent ? <><User className="w-2.5 h-2.5" /> {(m.member_id && m.member_id !== me?.member_id && members.find((x) => x.id === m.member_id)?.nome) || "Você"}</> : isUser ? null : <><Bot className="w-2.5 h-2.5" /> IA</>}
                       {fmtTime(m.created_at) && <span>{isUser ? "" : "· "}{fmtTime(m.created_at)}</span>}
                       {m.editada_em && <span title="A mensagem foi editada">· Editada</span>}
+                      {marcadas.fixadas.some((f) => f.message_id === m.id) && (
+                        <span title="Fixada no topo da conversa" className="inline-flex"><Pin className="w-2.5 h-2.5" /></span>
+                      )}
+                      {marcadas.favoritas.includes(m.id) && (
+                        <span title="Nas suas favoritas" className="inline-flex"><Star className="w-2.5 h-2.5 fill-current" /></span>
+                      )}
                       {m.apagada_em && (
                         <span title="Apagada para todos pelo painel — o contato vê «Esta mensagem foi apagada»">
                           · Apagada por {m.apagada_por?.nome || "alguém da equipe"} às {fmtTime(m.apagada_em)}
