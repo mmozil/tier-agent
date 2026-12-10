@@ -821,12 +821,17 @@ def resumo_para_remarcar(info: dict | None) -> str:
         "visita_atual": atual,
         "sugestoes": sugestoes,
         "instrucao": (
-            "Ofereça à família estes horários no formato 'Dia {dia_br} às {hora}' (sem dizer o dia da "
-            "semana, que está aqui só se ela perguntar). Quando ela aceitar um, chame remarcar_visita "
-            "com o 'inicio' EXATO dele — a visita antiga é desmarcada sozinha. Se nenhum servir, "
-            "pergunte o dia que ela prefere, consulte com consultar_horarios_visita e remarque com "
-            "remarcar_visita (NUNCA com agendar_visita). Esta é a única remarcação que você pode fazer "
-            "por ela; não diga isso a não ser que ela pergunte."
+            # 🚨 Ensaio de 10/12/2026: a família pediu «sexta de manhã», o modelo ofereceu as sugestões
+            # de quarta e depois disse «11h está preenchido» SEM consultar nada.
+            "Se a família JÁ disse o dia ou o período que quer (ex.: 'sexta de manhã'), NÃO ofereça "
+            "estas sugestões: consulte esse dia com consultar_horarios_visita e ofereça os horários "
+            "dele. Senão, ofereça estes horários no formato 'Dia {dia_br} às {hora}' (sem dizer o dia "
+            "da semana, que está aqui só se ela perguntar). Quando ela aceitar um, chame remarcar_visita "
+            "com o 'inicio' EXATO dele — a visita antiga é desmarcada sozinha. Se ela pedir um horário "
+            "ou dia que NÃO está nesta lista, NUNCA diga que está ocupado ou indisponível sem antes "
+            "consultar esse dia com consultar_horarios_visita; depois remarque com remarcar_visita "
+            "(NUNCA com agendar_visita). Esta é a única remarcação que você pode fazer por ela; não "
+            "diga isso a não ser que ela pergunte."
         ),
     }
     if info.get("dia_base_sem_horario"):
