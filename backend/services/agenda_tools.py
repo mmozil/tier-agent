@@ -68,7 +68,16 @@ def _base_url() -> str:
     return get_settings().tier_erp_api_url.rstrip("/") + "/api/crm-agenda"
 
 
-def _fallback_msg(slug: str) -> str:
+def _fallback_msg(slug: str, remarcacao: bool = False) -> str:
+    if remarcacao:
+        # 🚨 Revisão de 10/12/2026: o link agenda uma visita NOVA e não desmarca a antiga — para quem
+        # está remarcando, ficariam duas visitas no nome dela.
+        return (
+            "[a agenda está temporariamente indisponível. Peça desculpas e diga que não conseguiu "
+            "acessar a agenda agora. Se a família está REMARCANDO uma visita que já tem, NÃO mande link "
+            "nenhum: peça para ligar na secretaria (o número está nas suas instruções). Só se for a "
+            f"primeira visita dela, ofereça o link {PUBLIC_CALENDAR_BASE}/{slug} para agendar pela página.]"
+        )
     return (
         "[a agenda está temporariamente indisponível. Peça desculpas ao cliente, diga que não "
         "conseguiu acessar a agenda agora e ofereça o link "
@@ -504,7 +513,9 @@ async def _get_config(slug: str) -> dict | None:
 # ─────────────────────────────────────────────────────────────────────────────
 # Handlers (assinatura idêntica às tools MCP: (args: dict) -> Awaitable[str])
 # ─────────────────────────────────────────────────────────────────────────────
-def _make_consultar_handler(slug: str, turno: dict | None = None) -> Callable[[dict], Awaitable[str]]:
+def _make_consultar_handler(
+    slug: str, turno: dict | None = None, remarcacao: bool = False
+) -> Callable[[dict], Awaitable[str]]:
     async def _handler(args: dict) -> str:
         # 🚨 O LOOP DE 04/09/2026. No mesmo turno o modelo chamava `agendar_visita`
         # e, logo depois, `consultar_horarios_visita` para o mesmo dia. O
@@ -532,14 +543,14 @@ def _make_consultar_handler(slug: str, turno: dict | None = None) -> Callable[[d
                 r = await cli.get(f"{_base_url()}/{slug}/slots", params={"de": data})
         except Exception:
             logger.exception("agenda_tools: GET slots %s falhou", slug)
-            return _fallback_msg(slug)
+            return _fallback_msg(slug, remarcacao)
         if r.status_code >= 400:
             logger.warning("agenda_tools: GET slots %s retornou %s", slug, r.status_code)
-            return _fallback_msg(slug)
+            return _fallback_msg(slug, remarcacao)
         try:
             payload = r.json()
         except Exception:  # noqa: BLE001
-            return _fallback_msg(slug)
+            return _fallback_msg(slug, remarcacao)
         return json.dumps(summarize_slots(payload, data), ensure_ascii=False)
 
     return _handler
@@ -567,7 +578,15 @@ def _make_agendar_handler(
         # Remarcação ligada (10/12/2026): família que JÁ tem visita não ganha uma segunda pelo
         # agendamento novo — o POST /agendar não desmarca a antiga, e ficariam duas visitas vivas
         # no nome dela, sem contar como reagendamento. Vai para a remarcação, que tem o limite.
-        if checar_remarcacao and not (turno or {}).get("agendado"):
+        ja = (turno or {}).get("agendado")
+        if ja and ja.get("remarcada"):
+            # Revisão de 10/12/2026: depois de remarcar no turno, a trava abaixo era pulada e um
+            # agendar_visita em seguida criava a segunda visita viva.
+            return (
+                f"[NÃO agendado: VOCÊ JÁ REMARCOU a visita desta família nesta resposta para {ja['quando']}. "
+                "NÃO agende outra. Apenas confirme à família o novo dia, a hora e o local.]"
+            )
+        if checar_remarcacao and not ja:
             recusa = texto_de_familia_com_visita(await _consultar_remarcacao(slug, customer_phone))
             if recusa:
                 return recusa
@@ -586,7 +605,7 @@ def _make_agendar_handler(
                 r = await cli.post(f"{_base_url()}/{slug}/agendar", json=body)
         except Exception:
             logger.exception("agenda_tools: POST agendar %s falhou", slug)
-            return _fallback_msg(slug)
+            return _fallback_msg(slug, checar_remarcacao)
 
         if r.status_code in (200, 201):
             try:
@@ -629,7 +648,7 @@ def _make_agendar_handler(
                 "cliente e chame agendar_visita de novo.]"
             )
         logger.warning("agenda_tools: POST agendar %s retornou %s: %s", slug, r.status_code, r.text[:200])
-        return _fallback_msg(slug)
+        return _fallback_msg(slug, checar_remarcacao)
 
     return _handler
 
@@ -755,8 +774,16 @@ def texto_de_familia_com_visita(info: dict | None) -> str | None:
     if info.get("motivo") == "segundo_reagendamento":
         return _MSG_SEGUNDO_REAGENDAMENTO
     if not info.get("pode_remarcar"):
-        # Card fechado, sem card, telefone de duas famílias ou visita que passou sem desfecho: a IA
-        # não remarca, e o caminho antigo (agendar) continua valendo como era antes de 10/12/2026.
+        if info.get("motivo") in ("card_fechado", "sem_card") and visita and not visita.get("passou"):
+            # Visita FUTURA que a IA não pode mudar (revisão de 10/12/2026): agendar outra deixaria
+            # duas visitas vivas. Quem resolve é a secretaria.
+            return (
+                f"[NÃO agendado: esta família JÁ TEM visita marcada para {_quando_da_visita(visita)}, e ela "
+                "não pode ser mudada por aqui. NÃO agende outra: oriente a família, com gentileza, a falar "
+                "com a secretaria por telefone (o número está nas suas instruções).]"
+            )
+        # Telefone de duas famílias (pode ser OUTRA família pedindo a primeira visita) ou visita que
+        # passou sem desfecho (a antiga já não é visita viva): o agendamento segue como antes.
         return None
     faltou = " (e ela faltou)" if visita.get("passou") else ""
     return (
@@ -774,9 +801,10 @@ def resumo_para_remarcar(info: dict | None) -> str:
     if not info.get("tem_visita"):
         return (
             "[não há visita marcada (nem perdida nos últimos 30 dias) para o número desta conversa. "
-            "Se a família quer visitar, é um agendamento NOVO: consultar_horarios_visita e "
-            "agendar_visita. Se ela diz que marcou por OUTRO número, oriente a remarcar por telefone "
-            "com a secretaria (o número está nas suas instruções).]"
+            "Se a família diz que JÁ TEM visita marcada (pode ter sido por outro número), NÃO agende "
+            "outra: oriente a remarcar por telefone com a secretaria (o número está nas suas "
+            "instruções). Só se ela quer uma visita nova é agendamento NOVO: consultar_horarios_visita "
+            "e agendar_visita.]"
         )
     visita = info.get("visita") or {}
     if info.get("motivo") == "segundo_reagendamento":
@@ -849,6 +877,10 @@ def _make_horarios_remarcar_handler(slug: str, customer_phone: str | None) -> Ca
     return _handler
 
 
+# Os motivos do ERP em que a IA não remarca e a família fala com a secretaria.
+_CODIGOS_DO_TELEFONE = ("sem_card", "card_fechado", "desfecho_pendente", "telefone_ambiguo")
+
+
 def _codigo_do_erro(resp: httpx.Response) -> str:
     try:
         detail = resp.json().get("detail")
@@ -889,19 +921,46 @@ def _make_remarcar_handler(
                 )
         except Exception:
             logger.exception("agenda_tools: POST remarcar %s falhou", slug)
-            return _MSG_FALHA_REMARCAR
+            # Revisão de 10/12/2026: o tempo pode esgotar DEPOIS de o ERP remarcar. Antes de dizer
+            # «não consegui», confere como a visita ficou.
+            info = await _consultar_remarcacao(slug, customer_phone)
+            v = (info or {}).get("visita") or {}
+            if v.get("status") == "CONFIRMADO" and v.get("dia") == inicio[:10] and v.get("hora") == inicio[11:16]:
+                r = None
+                data = {"agendamento_id": v.get("agendamento_id"), "inicio": inicio}
+            else:
+                return _MSG_FALHA_REMARCAR
 
-        if r.status_code in (200, 201):
-            try:
-                data = r.json() if r.content else {}
-            except Exception:  # noqa: BLE001
-                data = {}
+        if r is None or r.status_code in (200, 201):
+            if r is not None:
+                try:
+                    data = r.json() if r.content else {}
+                except Exception:  # noqa: BLE001
+                    data = {}
+
             if not isinstance(data, dict):
                 data = {}
             iso = str(data.get("inicio") or inicio)
             quando = f"{_dia_br(iso)} às {iso[11:16]}" if len(iso) >= 16 else iso
             if turno is not None:
-                turno["agendado"] = {"inicio": iso, "quando": quando}
+                turno["agendado"] = {"inicio": iso, "quando": quando, "remarcada": True}
+            if data.get("ja_era_seu"):
+                # Revisão de 10/12/2026: o horário pedido é o da visita atual — nada mudou.
+                return json.dumps(
+                    {
+                        "sucesso": True,
+                        "agendamento_id": data.get("agendamento_id") or data.get("id"),
+                        "inicio": iso,
+                        "dia_br": _dia_br(iso),
+                        "hora": iso[11:16],
+                        "local": (config or {}).get("local"),
+                        "mensagem": (
+                            "A visita da família JÁ ESTÁ marcada para este dia e hora — nada mudou. "
+                            "Confirme à família o dia, a hora e o local."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
             return json.dumps(
                 {
                     "sucesso": True,
@@ -927,15 +986,24 @@ def _make_remarcar_handler(
                 "[esse horário acabou de ser tomado ou não está na agenda. Chame horarios_para_remarcar de "
                 "novo (ou consultar_horarios_visita para o dia que a família pediu) e ofereça outra opção.]"
             )
-        if codigo == "sem_visita":
-            return (
-                "[não há visita deste número para remarcar. Se a família quer visitar, é um agendamento "
-                "NOVO: consultar_horarios_visita e agendar_visita.]"
-            )
-        if codigo in ("sem_card", "card_fechado", "desfecho_pendente", "telefone_ambiguo"):
+        if codigo in _CODIGOS_DO_TELEFONE:
             # Negociação fechada, visita que passou sem desfecho ou telefone de duas famílias: quem
             # remarca é a secretaria (ver `_motivo_para_nao_remarcar` no ERP).
             return _MSG_REMARCAR_PELO_TELEFONE
+        if codigo == "sem_visita":
+            return (
+                "[não há visita deste número para remarcar. Se a família diz que JÁ TEM visita (pode ter "
+                "sido marcada por outro número), NÃO agende outra: oriente a remarcar por telefone com a "
+                "secretaria (o número está nas suas instruções). Só se ela quer uma visita nova é "
+                "agendamento NOVO: consultar_horarios_visita e agendar_visita.]"
+            )
+        if r.status_code == 409:
+            # Revisão de 10/12/2026: corrida perdida no miolo (409 sem código) ou outra remarcação da
+            # mesma família em curso (`em_andamento`) — é para tentar de novo, não para mandar ligar.
+            return (
+                "[não deu para remarcar para esse horário agora. Chame horarios_para_remarcar de novo "
+                "para ver como a visita ficou e ofereça outra opção à família.]"
+            )
         logger.warning("agenda_tools: POST remarcar %s retornou %s: %s", slug, r.status_code, r.text[:200])
         return _MSG_FALHA_REMARCAR
 
@@ -1470,9 +1538,10 @@ async def discover_agenda_tools(
     turno: dict = {}
     permitidas = await get_agenda_tools_permitidas(db, agent_id)
     # Remarcação (10/12/2026) é OPT-IN: só com `remarcar_visita` na lista fechada do agente.
-    remarcar = permitidas is not None and "remarcar_visita" in permitidas
+    # Revisão de 10/12/2026: as DUAS juntas — com só uma, as instruções mandariam chamar a que falta.
+    remarcar = permitidas is not None and set(REMARCAR_TOOLS) <= permitidas
     handlers = {
-        "consultar_horarios_visita": _make_consultar_handler(slug, turno),
+        "consultar_horarios_visita": _make_consultar_handler(slug, turno, remarcacao=remarcar),
         "agendar_visita": _make_agendar_handler(
             slug, config, agendar_schema, extras_map, customer_phone, turno, checar_remarcacao=remarcar
         ),

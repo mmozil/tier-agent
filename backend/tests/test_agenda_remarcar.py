@@ -190,10 +190,21 @@ def test_familia_que_faltou_tambem_vai_para_a_remarcacao():
 def test_trava_deixa_seguir_quando_nao_sabe_ou_nao_tem_visita():
     assert texto_de_familia_com_visita(None) is None
     assert texto_de_familia_com_visita({"tem_visita": False}) is None
-    # A IA não remarca (card fechado, sem card, duas famílias, desfecho pendente): o agendamento de
-    # sempre continua valendo, como era antes.
-    for motivo in ("sem_card", "card_fechado", "desfecho_pendente", "telefone_ambiguo"):
+    # Duas famílias no telefone (pode ser outra pedindo a 1ª visita) ou visita que já passou: o
+    # agendamento de sempre continua valendo, como era antes.
+    for motivo in ("desfecho_pendente", "telefone_ambiguo"):
         assert texto_de_familia_com_visita({**INFO_PODE, "pode_remarcar": False, "motivo": motivo}) is None
+    passada = {**INFO_PODE["visita"], "passou": True}
+    for motivo in ("sem_card", "card_fechado"):
+        info = {**INFO_PODE, "visita": passada, "pode_remarcar": False, "motivo": motivo}
+        assert texto_de_familia_com_visita(info) is None
+
+
+@pytest.mark.parametrize("motivo", ["sem_card", "card_fechado"])
+def test_visita_futura_que_a_ia_nao_muda_tambem_nao_ganha_outra(motivo):
+    """Revisão de 10/12: card perdido com visita futura viva — agendar outra deixaria duas."""
+    recusa = texto_de_familia_com_visita({**INFO_PODE, "pode_remarcar": False, "motivo": motivo})
+    assert recusa.startswith("[NÃO agendado") and "secretaria" in recusa and "15/12 às 09:00" in recusa
 
 
 def test_trava_no_segundo_reagendamento_manda_ligar():
@@ -222,6 +233,19 @@ def test_agendar_segue_normal_quando_a_consulta_falha(erp):
     saida = _rodar(_agendar(True)(dict(_ARGS_AGENDAR)))
     assert json.loads(saida)["agendamento_id"] == 77
     assert [c[0] for c in erp.chamadas] == ["GET", "POST"]
+
+
+def test_agendar_depois_de_remarcar_no_mesmo_turno_nao_cria_outra(erp):
+    """Revisão de 10/12: com o turno marcado pela remarcação, a trava era pulada e o POST saía."""
+    turno = {"agendado": {"inicio": "2026-12-16T08:30:00-03:00", "quando": "16/12 às 08:30", "remarcada": True}}
+    saida = _rodar(_agendar(True, turno)(dict(_ARGS_AGENDAR)))
+    assert "JÁ REMARCOU" in saida and erp.chamadas == []
+
+
+def test_queda_do_erp_no_agendar_nao_manda_link_para_quem_remarca(erp):
+    erp.respostas = {"GET": _Resp(503, {}), "POST": RuntimeError("rede")}
+    saida = _rodar(_agendar(True)(dict(_ARGS_AGENDAR)))
+    assert "NÃO mande link" in saida
 
 
 def test_agendar_sem_remarcacao_ligada_nao_consulta_nada(erp):
@@ -267,6 +291,8 @@ def test_segunda_chamada_no_mesmo_turno_nao_vira_segundo_reagendamento(erp):
         (409, "card_fechado", "secretaria"),
         (409, "desfecho_pendente", "secretaria"),
         (409, "telefone_ambiguo", "secretaria"),
+        (409, "em_andamento", "Chame horarios_para_remarcar de novo"),
+        (409, "", "Chame horarios_para_remarcar de novo"),  # corrida perdida no miolo: tentar de novo
         (500, "", "não consegui acessar a agenda"),
     ],
 )
@@ -276,6 +302,32 @@ def test_recusas_do_erp_viram_instrucao_certa(erp, status, codigo, trecho):
     saida = _rodar(_make_remarcar_handler("ccda", _CONFIG, TELEFONE_DO_CANAL, {})({"inicio": "2026-12-16T08:30:00-03:00"}))
     assert trecho in saida
     assert "agendamento_id" not in saida
+
+
+def test_mesmo_horario_da_visita_atual_nao_diz_remarcada(erp):
+    erp.respostas = {"POST": _Resp(200, {"sucesso": True, "ja_era_seu": True, "agendamento_id": 7,
+                                         "inicio": "2026-12-15T09:00:00-03:00"})}
+    saida = json.loads(_rodar(_make_remarcar_handler("ccda", _CONFIG, TELEFONE_DO_CANAL, {})(
+        {"inicio": "2026-12-15T09:00:00-03:00"})))
+    assert "JÁ ESTÁ marcada" in saida["mensagem"] and "remarcada" not in saida
+
+
+def test_tempo_esgotado_depois_de_remarcar_confere_antes_de_dizer_que_falhou(erp):
+    """Revisão de 10/12: o ERP remarcou, a resposta não chegou — a família não pode ouvir «não consegui»."""
+    depois = {**INFO_SEGUNDO, "visita": {**INFO_SEGUNDO["visita"], "dia": "2026-12-16", "hora": "08:30",
+                                          "agendamento_id": 555}}
+    erp.respostas = {"POST": RuntimeError("timeout"), "GET": _Resp(200, depois)}
+    turno: dict = {}
+    saida = json.loads(_rodar(_make_remarcar_handler("ccda", _CONFIG, TELEFONE_DO_CANAL, turno)(
+        {"inicio": "2026-12-16T08:30:00-03:00"})))
+    assert saida["remarcada"] and saida["agendamento_id"] == 555
+    assert turno["agendado"]["remarcada"]
+
+
+def test_tempo_esgotado_sem_remarcar_manda_ligar(erp):
+    erp.respostas = {"POST": RuntimeError("timeout"), "GET": _Resp(200, INFO_PODE)}
+    saida = _rodar(_make_remarcar_handler("ccda", _CONFIG, TELEFONE_DO_CANAL, {})({"inicio": "2026-12-16T08:30:00-03:00"}))
+    assert "não consegui acessar a agenda" in saida
 
 
 def test_remarcar_sem_segredo_nao_chama_o_erp(monkeypatch, erp):
@@ -300,6 +352,8 @@ def test_remarcar_com_inicio_invalido_pede_de_novo(erp):
         (None, False),  # sem lista = as ferramentas de sempre, NUNCA a remarcação
         ({"consultar_horarios_visita", "agendar_visita"}, False),
         ({"consultar_horarios_visita", "agendar_visita", "horarios_para_remarcar", "remarcar_visita"}, True),
+        # Revisão de 10/12: só uma das duas = nenhuma (as instruções mandariam chamar a que falta)
+        ({"consultar_horarios_visita", "agendar_visita", "remarcar_visita"}, False),
     ],
 )
 def test_remarcacao_so_existe_para_agente_que_a_lista(monkeypatch, lista, tem_remarcar):
