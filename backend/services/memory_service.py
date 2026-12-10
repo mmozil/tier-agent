@@ -258,6 +258,9 @@ async def add(
             system_override=None,
             agent_id=agent_id,
             use_cache=False,  # extração custom — não cacheia
+            # Tarefa interna: só lê a conversa e devolve JSON. Sem `tools=[]` ela recebia as ferramentas do
+            # agente — inclusive a de AGENDAR, e sem o telefone da família (10/12/2026).
+            tools=[],
         )
     except Exception as e:
         logger.warning("memory.add extract falhou: %s", e)

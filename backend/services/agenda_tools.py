@@ -213,7 +213,7 @@ def telefone_do_modelo(bruto: Any) -> str:
     (14268/69/70), soltos do card da conversa — e o CRM ficou parado em "Entrada
     de Lead" enquanto a família achava que tinha visita marcada."""
     digitos = re.sub(r"\D", "", str(bruto or ""))
-    return digitos if len(digitos) >= 10 else ""
+    return digitos if 10 <= len(digitos) <= 13 else ""
 
 
 def telefone_dito_pelo_cliente(digitos: str, textos_cliente: list[str]) -> bool:
@@ -244,11 +244,12 @@ def build_agendar_payload(
     args = args or {}
     canal = re.sub(r"\D", "", customer_phone or "")
     informado = telefone_do_modelo(args.get("telefone"))
+    if len(canal) >= 10 and informado[-8:] == canal[-8:]:
+        informado = ""  # o mesmo número escrito de outro jeito: vale o do canal, que o ERP reconhece
     if (
         informado
         and len(canal) >= 10
         and textos_cliente is not None
-        and informado[-8:] != canal[-8:]
         and not telefone_dito_pelo_cliente(informado, textos_cliente)
     ):
         logger.warning("agenda_tools: telefone do modelo não foi dito pelo cliente; usando o do canal")
@@ -702,6 +703,18 @@ _MSG_SEGUNDO_REAGENDAMENTO = (
     "remarcação por telefone, com a nossa secretaria» e passe o telefone da secretaria que está nas "
     "suas instruções. NÃO ofereça horários e NÃO agende outra visita.]"
 )
+# 🚨 10/12/2026 (CCDA, conversa 3240): o texto antigo dava os dois caminhos («ligue» ou «agende uma
+# nova»), a IA dizia os dois, a família escolhia um horário e ela chamava remarcar_visita outra vez —
+# quatro voltas com a mãe parada no carro. Um caminho só por vez.
+_MSG_SEM_VISITA = (
+    "[não há visita marcada (nem perdida nos últimos 30 dias) para o número desta conversa. Siga UM "
+    "caminho só, e NUNCA ofereça os dois na mesma mensagem: (1) se a família diz que JÁ TEM visita, ou "
+    "pediu para REMARCAR ou mudar o dia ou o horário, a visita pode estar em outro número: diga que não "
+    "localizou a visita por este número e oriente a remarcar por telefone com a secretaria (o número "
+    "está nas suas instruções). NÃO ofereça horários, NÃO agende outra e NÃO chame esta ferramenta de "
+    "novo. (2) Só se a família disser claramente que AINDA NÃO tem visita marcada é agendamento NOVO: "
+    "consultar_horarios_visita e depois agendar_visita, nunca remarcar_visita.]"
+)
 _MSG_REMARCAR_PELO_TELEFONE = (
     "[esta visita não pode ser remarcada por aqui. Oriente a família, com gentileza, a remarcar por "
     "telefone com a secretaria (o número está nas suas instruções). NÃO ofereça horários e NÃO "
@@ -791,6 +804,18 @@ def _quando_da_visita(visita: dict) -> str:
     return f"{visita.get('dia_br') or ''} às {visita.get('hora') or ''}".strip()
 
 
+def _segundo_reagendamento(visita: dict) -> str:
+    """Manda ligar — e diz qual é a visita que vale, quando ela ainda vai acontecer.
+
+    Sem a data, a família que já remarcou sai da conversa sem saber para quando ficou."""
+    if visita.get("status") != "CONFIRMADO" or visita.get("passou") or not visita.get("dia_br"):
+        return _MSG_SEGUNDO_REAGENDAMENTO
+    return (
+        f"{_MSG_SEGUNDO_REAGENDAMENTO} [Diga antes que a visita dela continua marcada para "
+        f"{_quando_da_visita(visita)}.]"
+    )
+
+
 def texto_de_familia_com_visita(info: dict | None) -> str | None:
     """Recusa do `agendar_visita` para família que JÁ tem visita — ou None (segue o agendamento).
 
@@ -799,7 +824,7 @@ def texto_de_familia_com_visita(info: dict | None) -> str | None:
         return None
     visita = info.get("visita") or {}
     if info.get("motivo") == "segundo_reagendamento":
-        return _MSG_SEGUNDO_REAGENDAMENTO
+        return _segundo_reagendamento(visita)
     if not info.get("pode_remarcar"):
         if info.get("motivo") in ("card_fechado", "sem_card") and visita and not visita.get("passou"):
             # Visita FUTURA que a IA não pode mudar (revisão de 10/12/2026): agendar outra deixaria
@@ -826,16 +851,10 @@ def resumo_para_remarcar(info: dict | None) -> str:
     if info is None:
         return _MSG_FALHA_REMARCAR
     if not info.get("tem_visita"):
-        return (
-            "[não há visita marcada (nem perdida nos últimos 30 dias) para o número desta conversa. "
-            "Se a família diz que JÁ TEM visita marcada (pode ter sido por outro número), NÃO agende "
-            "outra: oriente a remarcar por telefone com a secretaria (o número está nas suas "
-            "instruções). Só se ela quer uma visita nova é agendamento NOVO: consultar_horarios_visita "
-            "e agendar_visita.]"
-        )
+        return _MSG_SEM_VISITA
     visita = info.get("visita") or {}
     if info.get("motivo") == "segundo_reagendamento":
-        return _MSG_SEGUNDO_REAGENDAMENTO
+        return _segundo_reagendamento(visita)
     if not info.get("pode_remarcar"):
         return _MSG_REMARCAR_PELO_TELEFONE
     atual = {
@@ -1018,12 +1037,7 @@ def _make_remarcar_handler(
             # remarca é a secretaria (ver `_motivo_para_nao_remarcar` no ERP).
             return _MSG_REMARCAR_PELO_TELEFONE
         if codigo == "sem_visita":
-            return (
-                "[não há visita deste número para remarcar. Se a família diz que JÁ TEM visita (pode ter "
-                "sido marcada por outro número), NÃO agende outra: oriente a remarcar por telefone com a "
-                "secretaria (o número está nas suas instruções). Só se ela quer uma visita nova é "
-                "agendamento NOVO: consultar_horarios_visita e agendar_visita.]"
-            )
+            return _MSG_SEM_VISITA
         if r.status_code == 409:
             # Revisão de 10/12/2026: corrida perdida no miolo (409 sem código) ou outra remarcação da
             # mesma família em curso (`em_andamento`) — é para tentar de novo, não para mandar ligar.

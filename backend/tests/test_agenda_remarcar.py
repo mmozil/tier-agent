@@ -137,9 +137,25 @@ def test_segundo_reagendamento_manda_ligar_e_nao_oferece_horario():
     assert "AGENDÁVEIS" not in saida
 
 
+def test_segundo_reagendamento_diz_para_quando_ficou():
+    """Sem a data, a família que já remarcou sai da conversa sem saber qual visita vale."""
+    assert "15/12 às 09:00" in resumo_para_remarcar(INFO_SEGUNDO)
+    assert "15/12 às 09:00" in texto_de_familia_com_visita(INFO_SEGUNDO)
+    faltou = {**INFO_SEGUNDO, "visita": {**INFO_SEGUNDO["visita"], "passou": True, "status": "NAO_VEIO"}}
+    assert "15/12" not in resumo_para_remarcar(faltou)
+
+
 def test_sem_visita_e_agendamento_novo():
     saida = resumo_para_remarcar({"tem_visita": False})
     assert "agendamento NOVO" in saida and "agendar_visita" in saida
+
+
+def test_sem_visita_da_um_caminho_so():
+    """🚨 10/12/2026 (conversa 3240): «ligue» e «agende uma nova» no mesmo texto deram quatro voltas com a mãe."""
+    saida = resumo_para_remarcar({"tem_visita": False})
+    assert "NUNCA ofereça os dois" in saida
+    assert "NÃO chame esta ferramenta de novo" in saida
+    assert "nunca remarcar_visita" in saida
 
 
 def test_falha_do_erp_nao_manda_o_link_de_agendar():

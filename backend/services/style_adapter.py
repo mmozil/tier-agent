@@ -84,6 +84,7 @@ async def maybe_extract_style(
             system_override=None,
             agent_id=agent_id,
             use_cache=False,
+            tools=[],  # classificação interna: nunca com as ferramentas do agente (10/12/2026)
         )
     except Exception as e:
         logger.warning("style classify falhou: %s", e)

@@ -100,6 +100,7 @@ async def execute_route_to_specialist(ctx: ExecutionContext, config: dict) -> No
                 system_override=None,
                 agent_id=ctx.agent_id,
                 use_cache=False,
+                tools=[],  # só escolhe o especialista: nunca com as ferramentas do agente (10/12/2026)
             )
     except Exception as e:
         logger.warning("specialist router classifier falhou: %s — usando default", e)

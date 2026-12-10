@@ -157,8 +157,9 @@ def test_build_agendar_payload_prioriza_telefone_informado_na_conversa():
         # A família escreveu o número do outro responsável: esse vale.
         ("(11) 91234-5678", ["o telefone do pai é 11 91234-5678"], "11912345678"),
         ("5511912345678", ["pode ser no 91234.5678"], "5511912345678"),
-        # O próprio número da conversa, escrito de outro jeito.
-        ("(11) 99888-7766", ["oi"], "11998887766"),
+        # O próprio número da conversa, escrito de outro jeito: vale o do canal.
+        ("(11) 99888-7766", ["oi"], "5511998887766"),
+        ("99988-7766 / 11 99888-7766", ["oi"], "5511998887766"),
         # Sem nenhuma mensagem do cliente: vale o canal.
         ("(11) 91234-5678", [], "5511998887766"),
     ],
@@ -239,6 +240,10 @@ def test_placeholder_de_telefone_do_modelo_nao_vira_telefone():
 @pytest.mark.parametrize("lixo", ["{TELEFONE_3}", "(DDD) NÚMERO", "3", "0", "", "não informado", "1234"])
 def test_telefone_do_modelo_so_aceita_o_que_parece_telefone(lixo):
     assert telefone_do_modelo(lixo) == ""
+
+
+def test_telefone_do_modelo_recusa_dois_numeros_colados():
+    assert telefone_do_modelo("11 91234-5678 / 11 94043-0461") == ""
 
 
 def test_telefone_do_modelo_aceita_numero_de_verdade():
