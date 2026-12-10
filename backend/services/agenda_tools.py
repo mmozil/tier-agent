@@ -552,6 +552,7 @@ def _make_agendar_handler(
     extras_map: dict[str, str],
     customer_phone: str | None,
     turno: dict | None = None,
+    checar_remarcacao: bool = False,
 ) -> Callable[[dict], Awaitable[str]]:
     labels = (config or {}).get("labels") or {}
     nomes_legiveis = {
@@ -563,6 +564,13 @@ def _make_agendar_handler(
     }
 
     async def _handler(args: dict) -> str:
+        # Remarcação ligada (10/12/2026): família que JÁ tem visita não ganha uma segunda pelo
+        # agendamento novo — o POST /agendar não desmarca a antiga, e ficariam duas visitas vivas
+        # no nome dela, sem contar como reagendamento. Vai para a remarcação, que tem o limite.
+        if checar_remarcacao and not (turno or {}).get("agendado"):
+            recusa = texto_de_familia_com_visita(await _consultar_remarcacao(slug, customer_phone))
+            if recusa:
+                return recusa
         # REGRA DURA: não executa sem TODOS os obrigatórios coletados na conversa.
         faltam = missing_required_fields(args or {}, agendar_schema)
         if faltam:
@@ -622,6 +630,309 @@ def _make_agendar_handler(
             )
         logger.warning("agenda_tools: POST agendar %s retornou %s: %s", slug, r.status_code, r.text[:200])
         return _fallback_msg(slug)
+
+    return _handler
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Remarcação pela IA (CCDA, pedido do Augusto, 10/12/2026)
+# ─────────────────────────────────────────────────────────────────────────────
+# A família pede para remarcar → `horarios_para_remarcar` devolve a visita dela e DOIS horários
+# parecidos no dia seguinte → ela escolhe → `remarcar_visita` remarca pelo mesmo miolo da equipe
+# no ERP (cancela a antiga, espelha a data no card, nota na linha do tempo). UMA VEZ: no segundo
+# reagendamento o ERP recusa e a IA orienta a ligar para a secretaria.
+#
+# 🚨 Opt-in: as duas só existem para agente cuja lista `agenda_tools` cita `remarcar_visita`.
+#    Sem a lista, o agente segue com as ferramentas de sempre — nenhum outro cliente muda.
+# 🚨 A família é o TELEFONE DO CANAL, nunca um campo que o modelo preenche: remarcar desmarca a
+#    visita de alguém.
+# 🚨 Nada que volta ao modelo daqui leva a chave «agendamento_id», exceto o SUCESSO da
+#    remarcação: o freio do tier_engine lê essa chave como «um agendamento foi feito neste turno».
+REMARCAR_TOOLS = ("horarios_para_remarcar", "remarcar_visita")
+
+_MSG_SEGUNDO_REAGENDAMENTO = (
+    "[SEGUNDO REAGENDAMENTO — NÃO remarque. A visita desta família já foi remarcada uma vez. "
+    "Diga a ela, com gentileza: «Como este seria o seu segundo reagendamento, pedimos que faça a "
+    "remarcação por telefone, com a nossa secretaria» e passe o telefone da secretaria que está nas "
+    "suas instruções. NÃO ofereça horários e NÃO agende outra visita.]"
+)
+_MSG_REMARCAR_PELO_TELEFONE = (
+    "[esta visita não pode ser remarcada por aqui. Oriente a família, com gentileza, a remarcar por "
+    "telefone com a secretaria (o número está nas suas instruções). NÃO ofereça horários e NÃO "
+    "agende outra visita.]"
+)
+_MSG_FALHA_REMARCAR = (
+    "[não consegui acessar a agenda para remarcar agora. Peça desculpas e oriente a família a "
+    "remarcar por telefone com a secretaria (o número está nas suas instruções). NÃO agende outra "
+    "visita e NÃO mande o link de agendamento — ficariam duas visitas marcadas.]"
+)
+
+
+def build_remarcar_tool_schemas() -> list[dict]:
+    """As duas ferramentas da remarcação. Sem parâmetro de telefone: a família é o canal."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "horarios_para_remarcar",
+                "description": (
+                    "Use quando a família quer REMARCAR, mudar o dia ou o horário, adiar a visita que já "
+                    "tem marcada, ou quando faltou e quer ir em outro dia ('preciso remarcar', 'não vou "
+                    "conseguir ir', 'pode ser outro dia?', 'queria agendar para outro dia'). Isso é "
+                    "REMARCAÇÃO, não cancelamento. Devolve a visita atual dela e dois horários livres "
+                    "parecidos no dia seguinte — ou avisa que ela já remarcou antes e deve ligar."
+                ),
+                "parameters": {"type": "object", "properties": {}, "required": []},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "remarcar_visita",
+                "description": (
+                    "Remarca a visita que a família JÁ TEM para o novo horário que ELA escolheu "
+                    "(desmarca a antiga sozinho). Só chame depois que a família aceitar um horário "
+                    "oferecido. Nunca use agendar_visita para remarcar."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "inicio": {
+                            "type": "string",
+                            "description": (
+                                "O campo 'inicio' EXATO do horário escolhido, como veio de "
+                                "horarios_para_remarcar ou de consultar_horarios_visita."
+                            ),
+                        }
+                    },
+                    "required": ["inicio"],
+                },
+            },
+        },
+    ]
+
+
+async def _consultar_remarcacao(slug: str, customer_phone: str | None) -> dict | None:
+    """GET /crm-agenda/{slug}/remarcacao — a visita da família e as sugestões.
+
+    None = não deu para saber (sem telefone, sem segredo, rede, erro do ERP). Quem chama decide o
+    que fazer com a dúvida; nunca é lido como «não tem visita»."""
+    telefone = re.sub(r"\D", "", customer_phone or "")
+    secret = (get_settings().tier_erp_integration_secret or "").strip()
+    if len(telefone) < 8 or not secret:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as cli:
+            r = await cli.get(
+                f"{_base_url()}/{slug}/remarcacao",
+                params={"telefone": telefone},
+                headers={"X-Tier-Integration-Secret": secret},
+            )
+    except Exception:
+        logger.exception("agenda_tools: GET remarcacao %s falhou", slug)
+        return None
+    if r.status_code >= 400:
+        logger.warning("agenda_tools: GET remarcacao %s retornou %s", slug, r.status_code)
+        return None
+    try:
+        data = r.json()
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _quando_da_visita(visita: dict) -> str:
+    return f"{visita.get('dia_br') or ''} às {visita.get('hora') or ''}".strip()
+
+
+def texto_de_familia_com_visita(info: dict | None) -> str | None:
+    """Recusa do `agendar_visita` para família que JÁ tem visita — ou None (segue o agendamento).
+
+    Pura. Na dúvida (None) ou sem visita, o agendamento segue como sempre."""
+    if not info or not info.get("tem_visita"):
+        return None
+    visita = info.get("visita") or {}
+    if info.get("motivo") == "segundo_reagendamento":
+        return _MSG_SEGUNDO_REAGENDAMENTO
+    if not info.get("pode_remarcar"):
+        # Card fechado, sem card, telefone de duas famílias ou visita que passou sem desfecho: a IA
+        # não remarca, e o caminho antigo (agendar) continua valendo como era antes de 10/12/2026.
+        return None
+    faltou = " (e ela faltou)" if visita.get("passou") else ""
+    return (
+        f"[NÃO agendado: esta família JÁ TEM visita marcada para {_quando_da_visita(visita)}{faltou}. "
+        "Agendar outra deixaria duas visitas no nome dela. Se ela quer MUDAR o horário, isso é "
+        "remarcação: se ela já escolheu o novo horário, chame remarcar_visita com esse mesmo 'inicio'; "
+        "senão chame horarios_para_remarcar e ofereça as sugestões.]"
+    )
+
+
+def resumo_para_remarcar(info: dict | None) -> str:
+    """O que `horarios_para_remarcar` devolve ao modelo. Pura (testável sem HTTP)."""
+    if info is None:
+        return _MSG_FALHA_REMARCAR
+    if not info.get("tem_visita"):
+        return (
+            "[não há visita marcada (nem perdida nos últimos 30 dias) para o número desta conversa. "
+            "Se a família quer visitar, é um agendamento NOVO: consultar_horarios_visita e "
+            "agendar_visita. Se ela diz que marcou por OUTRO número, oriente a remarcar por telefone "
+            "com a secretaria (o número está nas suas instruções).]"
+        )
+    visita = info.get("visita") or {}
+    if info.get("motivo") == "segundo_reagendamento":
+        return _MSG_SEGUNDO_REAGENDAMENTO
+    if not info.get("pode_remarcar"):
+        return _MSG_REMARCAR_PELO_TELEFONE
+    atual = {
+        "dia_br": visita.get("dia_br"),
+        "hora": visita.get("hora"),
+        "semana": _dia_da_semana(str(visita.get("dia") or "")),
+        "faltou": bool(visita.get("passou")),
+    }
+    sugestoes = [
+        {
+            "dia_br": s.get("dia_br") or _dia_br(str(s.get("dia") or "")),
+            "semana": s.get("semana") or _dia_da_semana(str(s.get("dia") or "")),
+            "hora": s.get("hora"),
+            "inicio": s.get("inicio"),
+            # Sem «com»: a consultora da família passa na frente do rodízio, então o nome da dona
+            # do horário seria promessa errada (o ERP parou de mandar em 10/12/2026).
+        }
+        for s in (info.get("sugestoes") or [])
+        if s.get("inicio")
+    ]
+    if not sugestoes:
+        return json.dumps(
+            {
+                "visita_atual": atual,
+                "aviso": "Não há horário livre no dia seguinte nem nos próximos dias da agenda.",
+                "instrucao": (
+                    "Pergunte que dia a família prefere, consulte com consultar_horarios_visita e, "
+                    "quando ela escolher, chame remarcar_visita com o 'inicio' EXATO. Se não houver "
+                    "dia que sirva, oriente a remarcar por telefone com a secretaria."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    saida = {
+        # 'AGENDÁVEIS' de propósito: liga o freio `denies_slots` do tier_engine (o modelo negando
+        # horário que a ferramenta trouxe), igual ao `summarize_slots`.
+        "status": f"{len(sugestoes)} horários AGENDÁVEIS para remarcar",
+        "visita_atual": atual,
+        "sugestoes": sugestoes,
+        "instrucao": (
+            "Ofereça à família estes horários no formato 'Dia {dia_br} às {hora}' (sem dizer o dia da "
+            "semana, que está aqui só se ela perguntar). Quando ela aceitar um, chame remarcar_visita "
+            "com o 'inicio' EXATO dele — a visita antiga é desmarcada sozinha. Se nenhum servir, "
+            "pergunte o dia que ela prefere, consulte com consultar_horarios_visita e remarque com "
+            "remarcar_visita (NUNCA com agendar_visita). Esta é a única remarcação que você pode fazer "
+            "por ela; não diga isso a não ser que ela pergunte."
+        ),
+    }
+    if info.get("dia_base_sem_horario"):
+        saida["aviso"] = (
+            "O dia seguinte não tem horário livre: as sugestões são do próximo dia com vaga. Diga isso "
+            "à família com naturalidade."
+        )
+    return json.dumps(saida, ensure_ascii=False)
+
+
+def _make_horarios_remarcar_handler(slug: str, customer_phone: str | None) -> Callable[[dict], Awaitable[str]]:
+    async def _handler(args: dict) -> str:
+        return resumo_para_remarcar(await _consultar_remarcacao(slug, customer_phone))
+
+    return _handler
+
+
+def _codigo_do_erro(resp: httpx.Response) -> str:
+    try:
+        detail = resp.json().get("detail")
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(detail.get("codigo") or "") if isinstance(detail, dict) else ""
+
+
+def _make_remarcar_handler(
+    slug: str, config: dict, customer_phone: str | None, turno: dict | None = None
+) -> Callable[[dict], Awaitable[str]]:
+    async def _handler(args: dict) -> str:
+        # 🚨 Uma remarcação por turno. A segunda chamada (outro horário, na mesma resposta) já
+        # contaria como SEGUNDO reagendamento no ERP e mandaria a família ligar à toa.
+        ja = (turno or {}).get("agendado")
+        if ja:
+            return (
+                f"[VOCÊ JÁ REMARCOU nesta mesma resposta: {ja['quando']}. NÃO chame de novo. Apenas "
+                "confirme à família o novo dia, a hora e o local.]"
+            )
+        inicio = str((args or {}).get("inicio") or "").strip()
+        if len(inicio) < 16 or not _DATE_RE.match(inicio[:10]):
+            return (
+                "[horário inválido — chame de novo passando o campo 'inicio' EXATO do horário escolhido, "
+                "como veio de horarios_para_remarcar ou consultar_horarios_visita.]"
+            )
+        telefone = re.sub(r"\D", "", customer_phone or "")
+        secret = (get_settings().tier_erp_integration_secret or "").strip()
+        if len(telefone) < 8 or not secret:
+            logger.warning("agenda_tools: remarcar_visita sem telefone ou sem segredo (slug=%s)", slug)
+            return _MSG_FALHA_REMARCAR
+        try:
+            async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as cli:
+                r = await cli.post(
+                    f"{_base_url()}/{slug}/remarcar",
+                    json={"telefone": telefone, "inicio": inicio},
+                    headers={"X-Tier-Integration-Secret": secret},
+                )
+        except Exception:
+            logger.exception("agenda_tools: POST remarcar %s falhou", slug)
+            return _MSG_FALHA_REMARCAR
+
+        if r.status_code in (200, 201):
+            try:
+                data = r.json() if r.content else {}
+            except Exception:  # noqa: BLE001
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            iso = str(data.get("inicio") or inicio)
+            quando = f"{_dia_br(iso)} às {iso[11:16]}" if len(iso) >= 16 else iso
+            if turno is not None:
+                turno["agendado"] = {"inicio": iso, "quando": quando}
+            return json.dumps(
+                {
+                    "sucesso": True,
+                    "remarcada": True,
+                    # liga o freio de confirmação do tier_engine (como no agendar_visita)
+                    "agendamento_id": data.get("agendamento_id") or data.get("id"),
+                    "inicio": iso,
+                    "dia_br": _dia_br(iso),
+                    "hora": iso[11:16],
+                    "local": (config or {}).get("local"),
+                    "mensagem": (
+                        "Visita REMARCADA com sucesso e a anterior foi desmarcada. Confirme à família o "
+                        "novo dia, a hora e o local."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        codigo = _codigo_do_erro(r)
+        if codigo == "segundo_reagendamento":
+            return _MSG_SEGUNDO_REAGENDAMENTO
+        if codigo == "horario_indisponivel":
+            return (
+                "[esse horário acabou de ser tomado ou não está na agenda. Chame horarios_para_remarcar de "
+                "novo (ou consultar_horarios_visita para o dia que a família pediu) e ofereça outra opção.]"
+            )
+        if codigo == "sem_visita":
+            return (
+                "[não há visita deste número para remarcar. Se a família quer visitar, é um agendamento "
+                "NOVO: consultar_horarios_visita e agendar_visita.]"
+            )
+        if codigo in ("sem_card", "card_fechado", "desfecho_pendente", "telefone_ambiguo"):
+            # Negociação fechada, visita que passou sem desfecho ou telefone de duas famílias: quem
+            # remarca é a secretaria (ver `_motivo_para_nao_remarcar` no ERP).
+            return _MSG_REMARCAR_PELO_TELEFONE
+        logger.warning("agenda_tools: POST remarcar %s retornou %s: %s", slug, r.status_code, r.text[:200])
+        return _MSG_FALHA_REMARCAR
 
     return _handler
 
@@ -1152,10 +1463,13 @@ async def discover_agenda_tools(
     # sabe o que a outra acabou de fazer. Turno novo nasce limpo — remarcar na
     # mensagem seguinte continua funcionando como sempre.
     turno: dict = {}
+    permitidas = await get_agenda_tools_permitidas(db, agent_id)
+    # Remarcação (10/12/2026) é OPT-IN: só com `remarcar_visita` na lista fechada do agente.
+    remarcar = permitidas is not None and "remarcar_visita" in permitidas
     handlers = {
         "consultar_horarios_visita": _make_consultar_handler(slug, turno),
         "agendar_visita": _make_agendar_handler(
-            slug, config, agendar_schema, extras_map, customer_phone, turno
+            slug, config, agendar_schema, extras_map, customer_phone, turno, checar_remarcacao=remarcar
         ),
         "atualizar_etapa_crm": _make_etapa_handler(slug, customer_phone),
         "marcar_perda": _make_perda_handler(slug, customer_phone),
@@ -1168,7 +1482,10 @@ async def discover_agenda_tools(
         build_campo_tool_schema(),
         build_serie_tool_schema(),
     ]
-    permitidas = await get_agenda_tools_permitidas(db, agent_id)
+    if remarcar:
+        handlers["horarios_para_remarcar"] = _make_horarios_remarcar_handler(slug, customer_phone)
+        handlers["remarcar_visita"] = _make_remarcar_handler(slug, config, customer_phone, turno)
+        schemas += build_remarcar_tool_schemas()
     if permitidas is not None:
         schemas, handlers = filtrar_tools(schemas, handlers, permitidas)
         logger.info("agenda_tools: agent=%s com lista fechada %s", agent_id, sorted(handlers))

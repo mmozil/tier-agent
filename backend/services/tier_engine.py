@@ -1122,6 +1122,13 @@ async def send_message(
                 "dado OBRIGATÓRIO, pergunte SÓ o que falta — não re-liste horários. Depois de agendar, "
                 "confirme ao cliente com o resumo (dia, horário e local)."
             )
+            if "remarcar_visita" in remote_handlers:
+                # 10/12/2026 — remarcação pela IA: o «pode ser» pode ser o aceite de um horário
+                # de REMARCAÇÃO, e agendar_visita marcaria uma segunda visita.
+                _discipline_msg += (
+                    " Se for REMARCAÇÃO de uma visita que a família já tinha, chame remarcar_visita "
+                    "com o 'inicio' escolhido — NUNCA agendar_visita."
+                )
         else:
             _discipline_msg = (
                 "(sistema) O cliente CONFIRMOU o agendamento. AGENDE AGORA: chame pet_criar_agendamento com "
