@@ -761,6 +761,11 @@ async def send_message(
     """
     has_attachments = bool(attachments)
     has_history = bool(history)
+    # O que o CLIENTE escreveu, antes de mascarar: a agenda só aceita um telefone que não é o do
+    # canal se ele estiver aqui (10/12/2026 — o modelo passou o número da escola).
+    textos_cliente = [
+        str(h.get("content")) for h in history or [] if h.get("role") == "user" and h.get("content")
+    ] + [user_content or ""]
 
     # 1. Cache exact-match (pula se há imagem, histórico ou cache off).
     # Conversa com histórico NÃO é cacheável: o mesmo "nao"/"ok" significa coisas
@@ -842,7 +847,7 @@ async def send_message(
             from services import agenda_tools
 
             agenda_schemas, agenda_handlers = await agenda_tools.discover_agenda_tools(
-                db, agent_id, customer_phone=customer_phone
+                db, agent_id, customer_phone=customer_phone, textos_cliente=textos_cliente
             )
             if agenda_schemas:
                 base_tools = base_tools + agenda_schemas

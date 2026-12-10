@@ -149,6 +149,39 @@ def test_build_agendar_payload_prioriza_telefone_informado_na_conversa():
     assert body["telefone"] == "11912345678"
 
 
+@pytest.mark.parametrize(
+    ("informado", "textos", "esperado"),
+    [
+        # 🚨 10/12/2026 (conversa 3240): o modelo mandou o número da escola, que está na persona.
+        ("+55 11 94043-0461", ["Oi", "Sim as 14", "Maria Souza 30/6/2013"], "5511998887766"),
+        # A família escreveu o número do outro responsável: esse vale.
+        ("(11) 91234-5678", ["o telefone do pai é 11 91234-5678"], "11912345678"),
+        ("5511912345678", ["pode ser no 91234.5678"], "5511912345678"),
+        # O próprio número da conversa, escrito de outro jeito.
+        ("(11) 99888-7766", ["oi"], "11998887766"),
+        # Sem nenhuma mensagem do cliente: vale o canal.
+        ("(11) 91234-5678", [], "5511998887766"),
+    ],
+)
+def test_telefone_do_modelo_so_vale_se_o_cliente_escreveu(informado, textos, esperado):
+    _, extras_map = build_tool_schemas("ccda", CCDA_CONFIG)
+    body = build_agendar_payload(
+        {"inicio": "x", "nome": "y", "assunto": "z", "telefone": informado},
+        extras_map,
+        customer_phone="5511998887766",
+        textos_cliente=textos,
+    )
+    assert body["telefone"] == esperado
+
+
+def test_sem_telefone_do_canal_o_do_modelo_continua_valendo():
+    _, extras_map = build_tool_schemas("ccda", CCDA_CONFIG)
+    body = build_agendar_payload(
+        {"inicio": "x", "nome": "y", "assunto": "z", "telefone": "(11) 91234-5678"}, extras_map, None, ["oi"]
+    )
+    assert body["telefone"] == "11912345678"
+
+
 def test_summarize_slots_filtra_disponiveis_e_marca_agendaveis():
     payload = {
         "duracao_min": 30,

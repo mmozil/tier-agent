@@ -159,7 +159,8 @@ def build_tool_schemas(slug: str, config: dict) -> tuple[list[dict], dict[str, s
         "type": "string",
         "description": (
             "Telefone/WhatsApp do cliente com DDD (opcional — se não informar, o número do "
-            "WhatsApp da própria conversa é usado automaticamente)."
+            "WhatsApp da própria conversa é usado automaticamente). Só preencha se o CLIENTE escreveu "
+            "outro número na conversa; NUNCA use o telefone da própria empresa/escola."
         ),
     }
     props["email"] = {"type": "string", "description": "E-mail do cliente (opcional, se ele informar)."}
@@ -215,8 +216,17 @@ def telefone_do_modelo(bruto: Any) -> str:
     return digitos if len(digitos) >= 10 else ""
 
 
+def telefone_dito_pelo_cliente(digitos: str, textos_cliente: list[str]) -> bool:
+    """O número aparece em alguma mensagem do CLIENTE? (pelos 8 últimos dígitos)."""
+    final = (digitos or "")[-8:]
+    return len(final) == 8 and any(final in re.sub(r"\D", "", t or "") for t in textos_cliente)
+
+
 def build_agendar_payload(
-    args: dict, extras_map: dict[str, str], customer_phone: str | None = None
+    args: dict,
+    extras_map: dict[str, str],
+    customer_phone: str | None = None,
+    textos_cliente: list[str] | None = None,
 ) -> dict:
     """Monta o body do POST /crm-agenda/{slug}/agendar a partir dos args da tool.
 
@@ -225,9 +235,25 @@ def build_agendar_payload(
     - telefone: o informado na conversa continua tendo prioridade (a família às
       vezes dá o número de outro responsável) — mas agora só quando PARECE um
       telefone (ver `telefone_do_modelo`). Sem ele, cai no telefone REAL do
-      canal, que é a identidade com que o ERP acha o contato e o card."""
+      canal, que é a identidade com que o ERP acha o contato e o card.
+
+    🚨 10/12/2026 (CCDA, conversa 3240): o modelo mandou o telefone da SECRETARIA, que está na
+    persona. A visita nasceu num contato novo com o número da escola, a confirmação saiu para lá,
+    e quando a mãe pediu para remarcar o sistema disse que não havia visita. Por isso, havendo
+    telefone do canal, o do modelo só vale se o CLIENTE o escreveu (`textos_cliente`)."""
     args = args or {}
-    telefone = telefone_do_modelo(args.get("telefone")) or re.sub(r"\D", "", customer_phone or "")
+    canal = re.sub(r"\D", "", customer_phone or "")
+    informado = telefone_do_modelo(args.get("telefone"))
+    if (
+        informado
+        and len(canal) >= 10
+        and textos_cliente is not None
+        and informado[-8:] != canal[-8:]
+        and not telefone_dito_pelo_cliente(informado, textos_cliente)
+    ):
+        logger.warning("agenda_tools: telefone do modelo não foi dito pelo cliente; usando o do canal")
+        informado = ""
+    telefone = informado or canal
     body: dict[str, Any] = {
         "inicio": str(args.get("inicio") or "").strip(),
         "nome": str(args.get("nome") or "").strip(),
@@ -564,6 +590,7 @@ def _make_agendar_handler(
     customer_phone: str | None,
     turno: dict | None = None,
     checar_remarcacao: bool = False,
+    textos_cliente: list[str] | None = None,
 ) -> Callable[[dict], Awaitable[str]]:
     labels = (config or {}).get("labels") or {}
     nomes_legiveis = {
@@ -599,7 +626,7 @@ def _make_agendar_handler(
                 "Pergunte ao cliente o que falta (de forma natural, sem listar tudo de uma vez) "
                 "e chame agendar_visita de novo com tudo preenchido.]"
             )
-        body = build_agendar_payload(args or {}, extras_map, customer_phone)
+        body = build_agendar_payload(args or {}, extras_map, customer_phone, textos_cliente)
         try:
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as cli:
                 r = await cli.post(f"{_base_url()}/{slug}/agendar", json=body)
@@ -1515,7 +1542,7 @@ def _make_perda_handler(slug: str, customer_phone: str | None) -> Callable[[dict
 
 
 async def discover_agenda_tools(
-    db, agent_id: int, customer_phone: str | None = None
+    db, agent_id: int, customer_phone: str | None = None, textos_cliente: list[str] | None = None
 ) -> tuple[list[dict], dict[str, Callable[[dict], Awaitable[str]]]]:
     """Descobre as tools de agenda do agente (se ele tiver `agenda_slug` configurado).
 
@@ -1543,7 +1570,8 @@ async def discover_agenda_tools(
     handlers = {
         "consultar_horarios_visita": _make_consultar_handler(slug, turno, remarcacao=remarcar),
         "agendar_visita": _make_agendar_handler(
-            slug, config, agendar_schema, extras_map, customer_phone, turno, checar_remarcacao=remarcar
+            slug, config, agendar_schema, extras_map, customer_phone, turno, checar_remarcacao=remarcar,
+            textos_cliente=textos_cliente,
         ),
         "atualizar_etapa_crm": _make_etapa_handler(slug, customer_phone),
         "marcar_perda": _make_perda_handler(slug, customer_phone),
