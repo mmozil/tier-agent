@@ -240,10 +240,23 @@ async def _ids_da_busca(db: AsyncSession, user: CurrentUser, cond: list, termo: 
         nome = _sem_acento(
             f"{o.crm_nome or ''} {o.agenda_nome or ''} {o.contact_name or ''} {o.telefone_oculto or ''} {o.external_id}"
         )
-        fone = re.sub(r"[^0-9]", "", f"{o.external_id.split('@')[0]} {o.telefone_oculto or ''}")
-        if (procura and procura in nome) or (so_numero and digitos in fone):
+        if (procura and procura in nome) or (so_numero and _casa_telefone(digitos, o)):
             achadas.append(o.id)
     return achadas
+
+
+def _casa_telefone(digitos: str, o) -> bool:
+    """O que a pessoa digitou está no telefone desta conversa? (11/12/2026, M7)
+
+    O WhatsApp grava muito celular SEM o 9 (55 13 9164-9306) e quem procura digita COM o 9, como está no
+    CRM: eram 48 conversas da M7 que a busca jurava não existir. Compara com as duas formas. E o telefone do
+    código oculto é comparado à parte: colado no código, as pontas dos dois formavam números que não existem."""
+    termos = {digitos, digitos.lstrip("0")} if len(digitos) >= 10 else {digitos}  # «013 99164-9306»
+    for bruto in (o.external_id.split("@")[0], o.telefone_oculto or ""):
+        fone = re.sub(r"[^0-9]", "", bruto)
+        if fone and any(t in v for t in termos for v in _variantes_do_numero(fone)):
+            return True
+    return False
 
 
 @router.get("/resumo", response_model=dict)

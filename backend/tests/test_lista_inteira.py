@@ -204,6 +204,18 @@ def test_a_busca_acha_conversa_antiga_por_nome_e_por_telefone(s):
     assert len(_lista(s, busca="j")) == 200  # uma letra não busca
 
 
+def test_a_busca_por_telefone_nao_depende_do_nono_digito(s):
+    """11/12/2026 (M7): o WhatsApp grava muito celular sem o 9; digitado com o 9, como está no CRM, não achava."""
+    s.add(_conv(7100, OFICIAL, 0, external_id="551391649306@s.whatsapp.net"))  # gravado sem o 9
+    s.add(_conv(7101, OFICIAL, 0, external_id="5521987654321@s.whatsapp.net"))  # gravado com o 9
+    s.commit()
+    for termo in ("(13) 99164-9306", "+55 13 99164-9306", "13991649306", "99164-9306", "013 99164-9306", "9306"):
+        assert _lista(s, busca=termo) == [7100], termo
+    assert _lista(s, busca="(13) 9164-9306") == [7100]
+    assert _lista(s, busca="(21) 8765-4321") == [7101]  # e o contrário: digitado sem o 9
+    assert _lista(s, busca="(13) 99164-9307") == []
+
+
 def test_conversas_do_mesmo_contato(s):
     s.add_all([_conv(1, KAROL, 1, external_id="a@x"), _conv(2, OFICIAL, 2, external_id="a@x"), _conv(3, KAROL, 3)])
     s.commit()
