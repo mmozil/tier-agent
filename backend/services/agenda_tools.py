@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 
 from core.config import get_settings
+from services import agenda_familia
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,9 @@ AGENDA_SLUG_PARAM = "agenda_slug"
 AGENDA_TOOLS_PARAM = "agenda_tools"
 
 _HTTP_TIMEOUT_S = 10.0  # REGRA DURA do contrato — nunca segurar o turno além disso
+# A consulta da família roda em TODA mensagem, antes de o modelo pensar: curta, e sem ela a IA
+# segue como sempre seguiu.
+_FAMILIA_TIMEOUT_S = 3.0
 _CONFIG_TTL_S = 300.0
 # slug -> (monotonic_ts, config). Stale-if-error: config velha é melhor que tool nenhuma.
 _config_cache: dict[str, tuple[float, dict]] = {}
@@ -592,6 +596,7 @@ def _make_agendar_handler(
     turno: dict | None = None,
     checar_remarcacao: bool = False,
     textos_cliente: list[str] | None = None,
+    conhecidos: dict[str, str] | None = None,
 ) -> Callable[[dict], Awaitable[str]]:
     labels = (config or {}).get("labels") or {}
     nomes_legiveis = {
@@ -617,7 +622,15 @@ def _make_agendar_handler(
         if checar_remarcacao and not ja:
             recusa = texto_de_familia_com_visita(await _consultar_remarcacao(slug, customer_phone))
             if recusa:
+                # 11/12/2026 (card 29020): a família respondeu tudo, o agendamento virou remarcação
+                # e as respostas sumiram. Ficam guardadas para o remarcar_visita deste turno.
+                agenda_familia.guardar_respostas(turno, args, extras_map)
                 return recusa
+        # O que o CRM já sabe completa o que o modelo não trouxe (11/12/2026).
+        args = agenda_familia.completar_com_cadastro(args or {}, conhecidos)
+        quem = agenda_familia.quem_e_o_aluno(args, conhecidos)
+        if quem:
+            return quem
         # REGRA DURA: não executa sem TODOS os obrigatórios coletados na conversa.
         faltam = missing_required_fields(args or {}, agendar_schema)
         if faltam:
@@ -625,7 +638,15 @@ def _make_agendar_handler(
             return (
                 f"[NÃO agendado — ainda faltam dados obrigatórios: {legiveis}. "
                 "Pergunte ao cliente o que falta (de forma natural, sem listar tudo de uma vez) "
-                "e chame agendar_visita de novo com tudo preenchido.]"
+                "e chame agendar_visita de novo com tudo preenchido."
+                # 11/12/2026 (dono, CCDA): quem não quer passar os dados recebe o link, sem insistência.
+                + (
+                    " Se a família já mostrou que NÃO quer informar, não insista: siga o que as suas instruções "
+                    "mandam para família resistente."
+                    if checar_remarcacao
+                    else ""
+                )
+                + "]"
             )
         body = build_agendar_payload(args or {}, extras_map, customer_phone, textos_cliente)
         try:
@@ -727,8 +748,22 @@ _MSG_FALHA_REMARCAR = (
 )
 
 
-def build_remarcar_tool_schemas() -> list[dict]:
-    """As duas ferramentas da remarcação. Sem parâmetro de telefone: a família é o canal."""
+def build_remarcar_tool_schemas(agendar_schema: dict | None = None, extras_map: dict[str, str] | None = None) -> list[dict]:
+    """As duas ferramentas da remarcação. Sem parâmetro de telefone: a família é o canal.
+
+    Com o schema do agendamento, as perguntas obrigatórias da agenda entram como parâmetros
+    OPCIONAIS: o que a família disser por conta própria fica salvo (11/12/2026)."""
+    params = ((agendar_schema or {}).get("function") or {}).get("parameters") or {}
+    opcionais = {
+        p: {
+            "type": "string",
+            "description": (
+                f'Opcional, NUNCA pergunte: preencha só se a família JÁ disse na conversa. Assunto: "{rotulo}"'
+            ),
+        }
+        for p, rotulo in (extras_map or {}).items()
+        if p in (params.get("required") or [])
+    }
     return [
         {
             "type": "function",
@@ -762,7 +797,8 @@ def build_remarcar_tool_schemas() -> list[dict]:
                                 "O campo 'inicio' EXATO do horário escolhido, como veio de "
                                 "horarios_para_remarcar ou de consultar_horarios_visita."
                             ),
-                        }
+                        },
+                        **opcionais,
                     },
                     "required": ["inicio"],
                 },
@@ -797,6 +833,30 @@ async def _consultar_remarcacao(slug: str, customer_phone: str | None) -> dict |
         data = r.json()
     except Exception:  # noqa: BLE001
         return None
+    return data if isinstance(data, dict) else None
+
+
+async def _consultar_familia(slug: str, customer_phone: str | None) -> dict | None:
+    """GET /crm-agenda/{slug}/familia — a visita e o que o CRM já sabe da família.
+
+    None = não deu para saber; a IA segue como sempre. 🚨 Nunca logar a resposta: tem dado pessoal."""
+    telefone = re.sub(r"\D", "", customer_phone or "")
+    secret = (get_settings().tier_erp_integration_secret or "").strip()
+    if len(telefone) < 8 or not secret:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=_FAMILIA_TIMEOUT_S) as cli:
+            # O telefone vai no cabeçalho: é uma consulta por mensagem, e na URL ele ficaria no log.
+            r = await cli.get(
+                f"{_base_url()}/{slug}/familia",
+                headers={"X-Tier-Integration-Secret": secret, "X-Tier-Telefone": telefone},
+            )
+        data = r.json() if r.status_code == 200 else None
+    except Exception as e:  # noqa: BLE001 — sem a consulta, o turno segue sem o bloco
+        logger.warning("agenda_tools: GET familia %s falhou: %s", slug, type(e).__name__)
+        return None
+    if r.status_code != 200:
+        logger.warning("agenda_tools: GET familia %s retornou %s", slug, r.status_code)
     return data if isinstance(data, dict) else None
 
 
@@ -936,7 +996,11 @@ def _codigo_do_erro(resp: httpx.Response) -> str:
 
 
 def _make_remarcar_handler(
-    slug: str, config: dict, customer_phone: str | None, turno: dict | None = None
+    slug: str,
+    config: dict,
+    customer_phone: str | None,
+    turno: dict | None = None,
+    extras_map: dict[str, str] | None = None,
 ) -> Callable[[dict], Awaitable[str]]:
     async def _handler(args: dict) -> str:
         # 🚨 Uma remarcação por turno. A segunda chamada (outro horário, na mesma resposta) já
@@ -962,7 +1026,11 @@ def _make_remarcar_handler(
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as cli:
                 r = await cli.post(
                     f"{_base_url()}/{slug}/remarcar",
-                    json={"telefone": telefone, "inicio": inicio},
+                    json={
+                        "telefone": telefone,
+                        "inicio": inicio,
+                        **agenda_familia.respostas_da_remarcacao(turno, args, extras_map or {}),
+                    },
                     headers={"X-Tier-Integration-Secret": secret},
                 )
         except Exception:
@@ -1556,13 +1624,20 @@ def _make_perda_handler(slug: str, customer_phone: str | None) -> Callable[[dict
 
 
 async def discover_agenda_tools(
-    db, agent_id: int, customer_phone: str | None = None, textos_cliente: list[str] | None = None
+    db,
+    agent_id: int,
+    customer_phone: str | None = None,
+    textos_cliente: list[str] | None = None,
+    contexto: dict | None = None,
 ) -> tuple[list[dict], dict[str, Callable[[dict], Awaitable[str]]]]:
     """Descobre as tools de agenda do agente (se ele tiver `agenda_slug` configurado).
 
     Mesmo contrato do `tool_provider_service.discover_agent_tools`: devolve
     `(schemas OpenAI-function, mapa nome->handler)`. Sem slug OU config inacessível →
-    `([], {})` e o agente segue sem as tools (degrada, nunca derruba a resposta)."""
+    `([], {})` e o agente segue sem as tools (degrada, nunca derruba a resposta).
+
+    `contexto` (dict vazio de quem chama) volta com a SITUAÇÃO DA FAMÍLIA — ver `agenda_familia`:
+    só para agente com a remarcação ligada, e só se o chamador pediu."""
     slug = await get_agenda_slug(db, agent_id)
     if not slug:
         return [], {}
@@ -1581,11 +1656,20 @@ async def discover_agenda_tools(
     # Remarcação (10/12/2026) é OPT-IN: só com `remarcar_visita` na lista fechada do agente.
     # Revisão de 10/12/2026: as DUAS juntas — com só uma, as instruções mandariam chamar a que falta.
     remarcar = permitidas is not None and set(REMARCAR_TOOLS) <= permitidas
+    # 11/12/2026 — antes de perguntar, a IA sabe o que o CRM já sabe.
+    conhecidos: dict[str, str] = {}
+    if remarcar and contexto is not None:
+        situacao = agenda_familia.montar_situacao(
+            await _consultar_familia(slug, customer_phone), config, agendar_schema, extras_map
+        )
+        contexto.update(situacao, extras_map=extras_map)
+        conhecidos = situacao["conhecidos"]
+        schemas = [schemas[0], agenda_familia.agendar_com_cadastro(agendar_schema, conhecidos)]
     handlers = {
         "consultar_horarios_visita": _make_consultar_handler(slug, turno, remarcacao=remarcar),
         "agendar_visita": _make_agendar_handler(
             slug, config, agendar_schema, extras_map, customer_phone, turno, checar_remarcacao=remarcar,
-            textos_cliente=textos_cliente,
+            textos_cliente=textos_cliente, conhecidos=conhecidos,
         ),
         "atualizar_etapa_crm": _make_etapa_handler(slug, customer_phone),
         "marcar_perda": _make_perda_handler(slug, customer_phone),
@@ -1600,8 +1684,8 @@ async def discover_agenda_tools(
     ]
     if remarcar:
         handlers["horarios_para_remarcar"] = _make_horarios_remarcar_handler(slug, customer_phone)
-        handlers["remarcar_visita"] = _make_remarcar_handler(slug, config, customer_phone, turno)
-        schemas += build_remarcar_tool_schemas()
+        handlers["remarcar_visita"] = _make_remarcar_handler(slug, config, customer_phone, turno, extras_map)
+        schemas += build_remarcar_tool_schemas(agendar_schema, extras_map)
     if permitidas is not None:
         schemas, handlers = filtrar_tools(schemas, handlers, permitidas)
         logger.info("agenda_tools: agent=%s com lista fechada %s", agent_id, sorted(handlers))

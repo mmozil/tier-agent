@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import get_settings
 from core.encryption import decrypt
 from models import TaFeatureFlag, TaLlmProvider
+from services import agenda_familia
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -823,6 +824,8 @@ async def send_message(
     # explícitas (ex: nó de playbook), respeita e não injeta as remotas.
     base_tools: list[dict] = list(tools) if tools is not None else list(_TOOL_SCHEMAS)
     remote_handlers: dict[str, Callable[[dict], Awaitable[str]]] = {}
+    # O que o CRM já sabe da família (agenda de visita) — preenchido por `discover_agenda_tools`.
+    _familia: dict = {}
     if agent_id is not None and tools is None:
         try:
             from services import tool_provider_service
@@ -847,7 +850,7 @@ async def send_message(
             from services import agenda_tools
 
             agenda_schemas, agenda_handlers = await agenda_tools.discover_agenda_tools(
-                db, agent_id, customer_phone=customer_phone, textos_cliente=textos_cliente
+                db, agent_id, customer_phone=customer_phone, textos_cliente=textos_cliente, contexto=_familia
             )
             if agenda_schemas:
                 base_tools = base_tools + agenda_schemas
@@ -894,6 +897,11 @@ async def send_message(
                     messages[0]["content"] = f"{messages[0]['content']}\n\n" + "\n".join(_linhas)
             except Exception:
                 logger.exception("tier_engine: prefetch pet_info_petshop falhou")
+
+    # 11/12/2026 (CCDA): antes de perguntar, a IA sabe se a família já tem visita e o que o CRM já
+    # tem dela. No FIM do prompt, que é o que o modelo lê por último.
+    if _familia.get("texto") and messages and messages[0].get("role") == "system":
+        messages[0]["content"] = f"{messages[0]['content']}\n\n{_familia['texto']}"
 
     async def _exec_loop(_data: dict) -> dict:
         """Executa o loop de tool-use a partir de _data até o modelo parar de chamar
@@ -1070,8 +1078,18 @@ async def send_message(
     _agenda_ou_pet = _has_pet_tools or _has_agenda_tools
     # Horas que o PRÓPRIO agente já ofereceu nesta conversa (turnos anteriores e o
     # texto que ele escreveu antes de chamar ferramenta neste turno).
+    # E a hora da visita que a família JÁ TEM, que o bloco do cadastro manda confirmar (11/12/2026).
     _horas_ja_ofertadas = horas_citadas(
-        " ".join(m["content"] for m in messages if m.get("role") == "assistant" and isinstance(m.get("content"), str))
+        " ".join(
+            [
+                *(
+                    m["content"]
+                    for m in messages
+                    if m.get("role") == "assistant" and isinstance(m.get("content"), str)
+                ),
+                agenda_familia.hora_da_visita_citada(text, _familia),
+            ]
+        )
     )
 
     _discipline_msg = None
@@ -1259,6 +1277,50 @@ async def send_message(
         except Exception:
             logger.exception("tier_engine: freio de disciplina de ferramenta falhou")
 
+    # 11/12/2026 (CCDA, conversa 3454): a mãe remarcava e a IA pediu sete dados, quatro deles já no
+    # card. A regra está no prompt, mas o roteiro da persona é mais forte: a disciplina mora aqui.
+    # Depois dos outros freios, para pegar também a resposta que um deles mandou refazer. Com a visita
+    # já gravada neste turno não freia: a mensagem do freio manda agendar, e seria a segunda vez.
+    _aviso_dados = None
+    if (
+        active_tools and text and _familia
+        and not any(
+            m.get("role") == "tool" and "agendamento_id" in str(m.get("content") or "") for m in messages
+        )
+    ):
+        _extras = _familia.get("extras_map") or {}
+        # A ferramenta acabou de dizer o que falta (é de OUTRO filho): pedir é o certo.
+        _falta_dado = any(
+            m.get("role") == "tool" and "faltam dados obrigat" in str(m.get("content") or "") for m in messages
+        )
+        if agenda_familia.insistiu_com_quem_resiste(text, user_content or "", _familia, _extras, history):
+            _aviso_dados = ("insists_on_data", agenda_familia.MSG_RESISTENTE)
+        elif (
+            _familia.get("texto") and not _falta_dado
+            and agenda_familia.pediu_o_que_ja_temos(text, _familia, _extras, _user_texts)
+        ):
+            _aviso_dados = ("asks_known_data", agenda_familia.mensagem_do_freio(_familia))
+    if _aviso_dados:
+        brakes_fired.append(_aviso_dados[0])
+        messages.append({"role": "assistant", "content": text})
+        messages.append({"role": "user", "content": _aviso_dados[1]})
+        _antes_do_aviso = len(messages)
+        _nt = ""
+        try:
+            data = await _exec_loop(await _complete_with_fallback(provider, messages, active_tools))
+            _nt = _strip_thinking((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
+        except Exception:
+            logger.exception("tier_engine: freio de dado que ja temos falhou")
+        if _nt:
+            text = _nt
+        elif any(
+            m.get("role") == "tool" and "agendamento_id" in str(m.get("content") or "")
+            for m in messages[_antes_do_aviso:]
+        ):
+            # Remarcou e calou: a resposta velha (a que pede os dados) não pode sair. Vazio aqui liga a
+            # segunda chance do `mudo_apos_ferramenta`.
+            text = ""
+
     # Freio de UPSELL: fechou um agendamento mas NÃO ofereceu adicionais. Upsell é
     # disciplina de VENDA e o MiniMax não a segue pela persona → impõe no motor. Só dispara
     # se a tool de criação devolveu upsell_disponivel com algo a oferecer (taxidog ou extras)
@@ -1398,7 +1460,12 @@ async def send_message(
         text = pii_redactor.restore(text, pii_mapping)
 
     # 6. Salva no cache (nunca quando há histórico — resposta é contextual)
-    if use_cache and not has_attachments and not has_history and text and not eh_silencio(text):
+    # Nem quando a resposta usou o cadastro da família: a 1ª mensagem («quero remarcar») é igual
+    # para todo mundo, e o cache entregaria a uma família a resposta feita para outra.
+    if (
+        use_cache and not has_attachments and not has_history and text and not eh_silencio(text)
+        and not _familia.get("texto")
+    ):
         from services import llm_cache
 
         await llm_cache.put(
