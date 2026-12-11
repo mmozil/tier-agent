@@ -206,7 +206,11 @@ async def _ids_da_busca(db: AsyncSession, user: CurrentUser, cond: list, termo: 
     linhas = (
         await db.execute(
             select(
-                TaConversation.id, TaConversation.connector_id, TaConversation.external_id, TaConversation.contact_name
+                TaConversation.id,
+                TaConversation.connector_id,
+                TaConversation.external_id,
+                TaConversation.contact_name,
+                TaConversation.crm_opportunity_id,
             )
             .where(*cond)
             .order_by(TaConversation.last_message_at.desc().nulls_last(), TaConversation.id.desc())
@@ -219,6 +223,7 @@ async def _ids_da_busca(db: AsyncSession, user: CurrentUser, cond: list, termo: 
             connector_id=r[1],
             external_id=r[2] or "",
             contact_name=r[3],
+            card=r[4],
             crm_nome=None,
             agenda_nome=None,
             telefone_oculto=None,
@@ -231,6 +236,8 @@ async def _ids_da_busca(db: AsyncSession, user: CurrentUser, cond: list, termo: 
         for o in lote:
             o.crm_nome = nomes.get(o.external_id)
     await _completar_com_agenda(db, user.tenant_id, itens)
+    # 11/12/2026 (M7): «4265» é o número do CARD, e o telefone do card pode não ser o do WhatsApp — quem sabe é o CRM.
+    cards = await nome_crm.cards_da_busca(user.tenant_id, termo, [o.card for o in itens])
 
     procura = _sem_acento(termo)
     digitos = re.sub(r"[^0-9]", "", termo)
@@ -240,7 +247,7 @@ async def _ids_da_busca(db: AsyncSession, user: CurrentUser, cond: list, termo: 
         nome = _sem_acento(
             f"{o.crm_nome or ''} {o.agenda_nome or ''} {o.contact_name or ''} {o.telefone_oculto or ''} {o.external_id}"
         )
-        if (procura and procura in nome) or (so_numero and _casa_telefone(digitos, o)):
+        if (procura and procura in nome) or (so_numero and _casa_telefone(digitos, o)) or (o.card in cards):
             achadas.append(o.id)
     return achadas
 

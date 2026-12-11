@@ -334,6 +334,29 @@ async def cards_dos_contatos(
     return cards, dados.get("url_do_card")
 
 
+async def cards_da_busca(
+    *, agent_tenant_id: int, termo: str, oportunidade_ids: list[int], timeout: float = 3.0
+) -> list[int]:
+    """Dos cards das conversas, os que casam com a busca: número, título, contato ou telefone (11/12/2026)."""
+    base, headers = _base_e_headers()
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as cli:
+            r = await cli.post(
+                f"{base}/api/tier-empresas/vendas/crm/agent/cards-da-busca",
+                json={
+                    "agent_tenant_id": agent_tenant_id,
+                    "termo": termo[:120],
+                    "oportunidade_ids": oportunidade_ids[:6000],
+                },
+                headers=headers,
+            )
+    except httpx.HTTPError as e:
+        raise ErpCrmError(f"Falha de rede ao procurar os cards no CRM: {e}") from e
+    if r.status_code >= 400:
+        raise _erro_do_erp(r)
+    return [int(i) for i in (r.json().get("ids") or [])]
+
+
 async def fotos_da_equipe(*, agent_tenant_id: int, nomes: list[str], timeout: float = 4.0) -> dict[str, str]:
     """{nome: url da foto} das pessoas da equipe que têm foto no CRM (09/11/2026, M7)."""
     base, headers = _base_e_headers()

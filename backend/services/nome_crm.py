@@ -93,6 +93,22 @@ async def nome_do_crm_por_telefone(tenant_id: int | None, telefone: str | None) 
     return (await nomes_do_crm(tenant_id, [digitos])).get(digitos)
 
 
+async def cards_da_busca(tenant_id: int | None, termo: str, cards: Iterable[int | None]) -> set[int]:
+    """Dos cards ligados às conversas, os que casam com a busca (11/12/2026, M7): «4265», o título do card ou o
+    telefone do card, que pode não ser o do WhatsApp. Nunca levanta e não pausa a conta: sem o CRM, a busca segue
+    por nome e telefone da conversa."""
+    ids = sorted({c for c in cards if c})
+    if not tenant_id or not ids or len((termo or "").strip()) < 3 or not erp_crm_client.integracao_ativa():
+        return set()
+    if _conta_pausada.get(tenant_id, 0.0) > time.monotonic():
+        return set()
+    try:
+        return set(await erp_crm_client.cards_da_busca(agent_tenant_id=tenant_id, termo=termo, oportunidade_ids=ids))
+    except Exception:  # noqa: BLE001 — a busca por nome e telefone já respondeu
+        logger.warning("[nome_crm] busca pelos cards falhou (tenant %s)", tenant_id, exc_info=True)
+        return set()
+
+
 # ── Foto da equipe (09/11/2026, M7) ───────────────────────────────────────────
 # O hover do número no Atendimento mostra de quem ele é, com a foto. A pessoa do Agent não
 # tem foto; a do CRM tem. Uma pergunta por conta a cada 10 min (a lista da equipe carrega

@@ -406,12 +406,15 @@ export function EmptyHint({
   text,
   ctaLabel,
   ctaTo,
+  ctaAcao,
   className = "",
 }: {
   icon: ComponentType<{ className?: string }>;
   text: string;
   ctaLabel?: string;
   ctaTo?: string;
+  /** Em vez de levar a outra página (`ctaTo`), faz algo aqui mesmo. */
+  ctaAcao?: () => void;
   className?: string;
 }) {
   return (
@@ -426,6 +429,15 @@ export function EmptyHint({
           {ctaLabel}
           <ArrowUpRight className="w-3.5 h-3.5" />
         </Link>
+      )}
+      {ctaLabel && ctaAcao && (
+        <button
+          type="button"
+          onClick={ctaAcao}
+          className="mt-2 text-[12.5px] font-medium text-[#003083] dark:text-[#5b9bff] hover:underline"
+        >
+          {ctaLabel}
+        </button>
       )}
     </div>
   );

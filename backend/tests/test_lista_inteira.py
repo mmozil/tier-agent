@@ -258,3 +258,25 @@ def test_resumo_vem_antes_da_rota_do_id():
 def test_fila_desconhecida_nao_passa():
     with pytest.raises(ValueError):
         filtro_conversas.condicao_fila("todas")
+
+
+def test_a_busca_acha_a_conversa_pelo_card(s, monkeypatch):
+    # 🚨 11/12/2026 (M7): «4265» é o número do card, e o telefone do card (final 0855) não é o do WhatsApp (final 0568)
+    _dia_de_disparo(s)
+    s.add(_conv(7000, KAROL, -90000, external_id="5511994960568", contact_name="José", crm_opportunity_id=33254))
+    s.add(_conv(7001, DEBORA, -90001, external_id="5511994960569", contact_name="Outro", crm_opportunity_id=33255))
+    s.commit()
+    pedidos = []
+
+    async def no_crm(tenant_id, termo, cards):
+        pedidos.append(sorted(c for c in cards if c))
+        return {33254, 999} if termo in ("4265", "(11) 99496-0855") else set()
+
+    monkeypatch.setattr(conversations.nome_crm, "cards_da_busca", no_crm)
+    assert _lista(s, busca="4265") == [7000]
+    assert _lista(s, busca="(11) 99496-0855") == [7000]
+    assert _lista(s, busca="4266") == []
+    assert pedidos[0] == [33254, 33255]
+    # quem não vê a conversa não a acha pelo card, e o card dela nem vai na pergunta
+    assert _lista(s, KAROLAINE, busca="4265", numero="5511000002168") == []
+    assert 33255 not in pedidos[-1]

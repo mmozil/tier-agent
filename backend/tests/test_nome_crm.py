@@ -128,3 +128,27 @@ async def test_fotos_com_erp_fora_do_ar_devolve_vazio(monkeypatch):
 
     monkeypatch.setattr(erp_crm_client, "fotos_da_equipe", falso)
     assert await N.fotos_da_equipe(18, ["Paulo Santana"]) == {}
+
+
+async def test_cards_da_busca_nunca_derruba_a_busca(monkeypatch):
+    pedidos = []
+
+    async def falso(*, agent_tenant_id, termo, oportunidade_ids, timeout=3.0):
+        pedidos.append((agent_tenant_id, termo, oportunidade_ids))
+        return [33254]
+
+    monkeypatch.setattr(erp_crm_client, "cards_da_busca", falso)
+    assert await N.cards_da_busca(18, "4265", [33254, None, 7, 33254]) == {33254}
+    assert pedidos == [(18, "4265", [7, 33254])]
+    # sem card, sem conta ou termo curto: nem pergunta
+    assert await N.cards_da_busca(18, "4265", [None]) == set()
+    assert await N.cards_da_busca(None, "4265", [7]) == set()
+    assert await N.cards_da_busca(18, "42", [7]) == set()
+    assert len(pedidos) == 1
+
+    async def cai(**_):
+        raise erp_crm_client.ErpCrmError("fora do ar")
+
+    monkeypatch.setattr(erp_crm_client, "cards_da_busca", cai)
+    assert await N.cards_da_busca(18, "4265", [7]) == set()
+    assert N._conta_pausada == {}  # o nome do contato continua vindo do CRM

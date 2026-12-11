@@ -1241,7 +1241,7 @@ export default function ConversasPage() {
       clearTimeout(id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, navFilter, scope, periodo, responsavel]);
+  }, [search, navFilter, scope, periodo, responsavel, leitura]); // leitura: «Não lidas» → «Tudo» procura de novo
 
   const msgsEndRef = useRef<HTMLDivElement | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1548,6 +1548,21 @@ export default function ConversasPage() {
       navRef.current = todasNav;
     }
     load(scope, false, viewRef.current);
+  }
+
+  /** A busca não achou nada e havia filtro ligado (11/12/2026, M7): procura o mesmo termo sem filtro nenhum. */
+  function procurarEmTudo() {
+    const todasNav: NavFilter = { type: "all" };
+    setNavFilter(todasNav);
+    navRef.current = todasNav;
+    setLeitura("tudo");
+    leituraRef.current = "tudo";
+    viewRef.current = null;
+    etiquetaRef.current = null;
+    setPeriodo(PERIODO_LIVRE);
+    setResponsavel(TODOS_RESPONSAVEIS);
+    setScope("todas");
+    load("todas", false, null);
   }
 
   // As outras conversas do contato: em qualquer número e de qualquer data, e não só entre as carregadas.
@@ -2369,6 +2384,15 @@ export default function ConversasPage() {
     { k: "snoozed", label: "Adiadas" },
   ] as { k: "todas" | "mine" | "unassigned" | "snoozed"; label: string }[];
 
+  // O que está escondendo conversa da busca, com o nome que a tela dá a cada filtro.
+  const filtrosDaBusca = [
+    navFilter.type !== "all" ? navTitle : "",
+    leitura !== "tudo" ? LEITURAS.find((l) => l.k === leitura)?.label || "" : "",
+    scope !== "todas" ? scopeTabs.find((t) => t.k === scope)?.label || "" : "",
+    periodo.modo !== "todas" ? rotuloDoPeriodo(periodo) : "",
+    responsavel === 0 ? "sem responsável" : responsavel !== TODOS_RESPONSAVEIS ? `de ${nomeDoResponsavel(responsavel) || "—"}` : "",
+  ].filter(Boolean);
+
   // Sub-nav (filas/canais/etiquetas/times). Em modo STANDALONE vai pro sidebar
   // principal (via portal pro slot #ta-conversas-subnav) — libera espaço no inbox.
   // Em modo EMBED (?embed=1, ex: inbox dentro do Tier Empresas), o sidebar do Agent
@@ -2852,7 +2876,12 @@ export default function ConversasPage() {
               {termoDaBusca && buscando ? (
                 <EmptyHint icon={Search} text="Procurando em todas as conversas…" />
               ) : termoDaBusca ? (
-                <EmptyHint icon={Search} text={`Nenhuma conversa encontrada para "${search}".`} />
+                <EmptyHint
+                  icon={Search}
+                  text={`Nenhuma conversa encontrada para "${search}"${filtrosDaBusca.length ? ` em: ${filtrosDaBusca.join(" · ")}` : ""}.`}
+                  ctaLabel={filtrosDaBusca.length ? "Procurar em todas as conversas" : undefined}
+                  ctaAcao={procurarEmTudo}
+                />
               ) : navFilter.type === "mentions" ? (
                 <EmptyHint icon={AtSign} text="Nenhuma menção — quando alguém te marcar numa nota interna (@você), a conversa aparece aqui." />
               ) : navFilter.type === "participants" ? (
