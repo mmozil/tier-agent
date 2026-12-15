@@ -1300,6 +1300,11 @@ async def send_message(
             and agenda_familia.pediu_o_que_ja_temos(text, _familia, _extras, _user_texts)
         ):
             _aviso_dados = ("asks_known_data", agenda_familia.mensagem_do_freio(_familia))
+        elif agenda_familia.mandou_ligar_quem_avisou(
+            text, user_content or "", _familia, _user_texts,
+            " ".join(str(m.get("content") or "") for m in messages if m.get("role") == "tool"),
+        ):
+            _aviso_dados = ("sends_to_call", agenda_familia.MSG_NAO_MANDE_LIGAR)
     if _aviso_dados:
         brakes_fired.append(_aviso_dados[0])
         messages.append({"role": "assistant", "content": text})

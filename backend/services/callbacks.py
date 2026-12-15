@@ -130,6 +130,7 @@ class Passo:
     exige_passo: str | None = None
     exige_fala_do_agente: tuple[str, ...] = ()
     adiar_para_a_janela: bool = False
+    pular_se_contato_disse: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,8 @@ def carregar_config(bruto) -> tuple[Config | None, list[str]]:
       silêncio arma o passo em qualquer conversa); false em `fala_do_agente`.
     - `exige_passo`: id de outro passo que já tem de ter sido enviado.
     - `exige_fala_do_agente`: lista de textos; a IA já tem de ter dito um deles na conversa.
+    - `pular_se_contato_disse`: lista de textos; se o CONTATO escreveu um deles na conversa, o passo não sai
+      (15/12/2026: «entendemos que você não tenha mais interesse» foi para quem tinha perguntado o valor).
     - `adiar_para_a_janela` (true/false, padrão false): o passo que vence fora da `janela` espera ela abrir
       (domingo 12:53 → segunda 08:00) em vez de se perder. No WhatsApp oficial, só dentro das 24 h do
       contato. Sem `janela`, não faz diferença.
@@ -322,6 +325,10 @@ def carregar_config(bruto) -> tuple[Config | None, list[str]]:
         if isinstance(pular_bruto, str):
             pular_bruto = [pular_bruto]
         pular = _lista_de_textos(pular_bruto, f"{nome}.pular_se_ja_enviado", erros, obrigatoria=pular_bruto is not None)
+        contato_disse = p.get("pular_se_contato_disse")
+        pular_contato = _lista_de_textos(
+            contato_disse, f"{nome}.pular_se_contato_disse", erros, obrigatoria=contato_disse is not None
+        )
         # Quem recebe (12/11/2026). Erro aqui derruba o PASSO: na dúvida, não manda.
         so_contato = p.get("so_conversa_iniciada_pelo_contato", tipo != "fala_do_agente")
         if not isinstance(so_contato, bool):
@@ -358,6 +365,7 @@ def carregar_config(bruto) -> tuple[Config | None, list[str]]:
                 exige_passo=exige_passo,
                 exige_fala_do_agente=exige_fala,
                 adiar_para_a_janela=adiar is True,
+                pular_se_contato_disse=pular_contato,
             )
         )
     # Passo que depende (gatilho ou exigência) de outro que caiu na validação nunca dispara: avisa.
@@ -554,6 +562,7 @@ def avaliar(
         r.motivos["*"] = "encerrada"
         return r
     ja_ditas = [normalizar(m.content) for m in msgs if m.role in ("assistant", "agent")]
+    falas_contato = [normalizar(m.content) for m in msgs if m.role == "user"]
     falas_ia = [normalizar(m.content) for m in msgs if m.role == "assistant" and not e_callback(m)]
     if aberta is None:
         aberta = aberta_pelo_contato(msgs)
@@ -591,6 +600,9 @@ def avaliar(
             continue
         if passo.pular_se_ja_enviado and any(_tem(t, passo.pular_se_ja_enviado) for t in ja_ditas):
             r.motivos[passo.id] = "ja_enviado"
+            continue
+        if passo.pular_se_contato_disse and any(_tem(t, passo.pular_se_contato_disse) for t in falas_contato):
+            r.motivos[passo.id] = "contato_disse"
             continue
         if not dentro_da_janela(cfg.janela, agora):
             # Como a tolerância: não fica guardado. Quando a janela abre, sai só se ainda estiver no prazo.

@@ -1659,6 +1659,11 @@ async def handle_inbound_message(
             db, conversation_id=conv.id, tenant_id=agent.tenant_id, role="user", tokens_in=0,
             content=text_content, attachments_json=_att or None,
         )
+        from services import agenda_aviso as _agenda_aviso_off
+
+        await _agenda_aviso_off.avisar_equipe(
+            db, agent.id, connector_kind, external_chat_id, text_content, ia_calada=True
+        )
         await _espelhar_no_crm(
             db, agent=agent, conv=conv, connector=connector, connector_kind=connector_kind,
             external_chat_id=external_chat_id, sender_name=sender_name, text_content=text_content,
@@ -1878,6 +1883,15 @@ async def handle_inbound_message(
         content=text_content, attachments_json=_att or None,
     )
     _cron.marca("conversa")
+
+    # ─── A família avisou que se atrasa ou que não vem à visita? (15/12/2026, CCDA) ───
+    # Antes da conversa assumida: com a IA calada é quando ninguém fica sabendo (conversa 3454).
+    from services import agenda_aviso
+
+    await agenda_aviso.avisar_equipe(
+        db, agent.id, connector_kind, external_chat_id, text_content, ia_calada=conv.status == "handed_off"
+    )
+    _cron.marca("aviso_visita")
 
     # ─── Conversa já assumida por humano? Bot fica em silêncio ───
     # Quando alguém da equipe assumiu (status handed_off), o bot NÃO responde mais

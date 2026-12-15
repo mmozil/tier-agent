@@ -272,7 +272,48 @@ def _linhas_da_visita(info: dict) -> list[str]:
     return []
 
 
+def _linhas_do_aviso(info: dict) -> list[str]:
+    """A família avisou (agora ou há pouco) e a equipe JÁ recebeu: a IA agradece, não manda ligar.
+
+    `aviso` só vem do ERP com alguém avisado de fato (15/12/2026, ver `agenda_aviso`)."""
+    aviso, quando = info.get("aviso"), _quando(info.get("visita") or {})
+    if aviso == "atraso":
+        return [
+            f"Ela avisou que vai se ATRASAR para a visita de hoje ({quando}), e a equipe JÁ FOI AVISADA pelo sistema. "
+            "Agradeça numa frase curta e diga que já avisou a equipe. NÃO mande ligar na secretaria. NÃO diga até que "
+            "horas ela pode chegar e NÃO garanta que será atendida depois da hora: se ela perguntar, diga que passou "
+            "a pergunta para a equipe. Não ofereça outro horário, a não ser que ela peça."
+        ]
+    if aviso == "nao_vem":
+        linhas = [
+            f"Ela avisou que não consegue vir, ou que quer mudar, a visita de {quando}, e a equipe JÁ FOI AVISADA pelo "
+            "sistema. Agradeça o aviso e NÃO mande ligar na secretaria para avisar nem para cancelar. Se ela só quer "
+            "cancelar, não insista: diga que a equipe já sabe e que é só chamar aqui quando quiser marcar de novo. Se "
+            "ela disser que agora consegue vir, confirme a visita."
+        ]
+        if info.get("motivo") == "segundo_reagendamento":
+            linhas.append("Só se ela quiser marcar OUTRO dia vale a mensagem do segundo reagendamento (ligar na secretaria).")
+        return linhas
+    return []
+
+
 def montar_situacao(
+    info: dict | None, config: dict, agendar_schema: dict, extras_map: dict[str, str]
+) -> dict[str, Any]:
+    """`_situacao_sem_aviso` mais o que a família avisou da visita, no fim do bloco.
+
+    `avisou` = «atraso» ou «nao_vem» já entregue à equipe · `ligar_e_o_certo` = o caminho que sobra para
+    ela é o telefone (segundo reagendamento, visita sem desfecho): o freio do «ligue» não fala."""
+    situacao = _situacao_sem_aviso(info, config, agendar_schema, extras_map)
+    linhas = _linhas_do_aviso(info) if isinstance(info, dict) else []
+    if linhas:
+        situacao["texto"] = "\n".join([situacao["texto"] or TITULO, *(f"- {x}" for x in linhas)])
+        situacao["avisou"] = info["aviso"]
+        situacao["ligar_e_o_certo"] = info["aviso"] == "nao_vem" and not info.get("pode_remarcar")
+    return situacao
+
+
+def _situacao_sem_aviso(
     info: dict | None, config: dict, agendar_schema: dict, extras_map: dict[str, str]
 ) -> dict[str, Any]:
     """O que o turno precisa saber da família.
@@ -492,3 +533,37 @@ def respostas_da_remarcacao(turno: dict | None, args: dict | None, extras_map: d
     if dados.get("assunto"):
         corpo["assunto"] = dados["assunto"]
     return corpo
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# O freio: mandou ligar quem já avisou
+# ─────────────────────────────────────────────────────────────────────────────
+#: Mandar ligar, com o verbo ou com o telefone. «Secretaria» sozinha não é: ela atende, recebe documento.
+_MANDA_LIGAR = re.compile(r"(?<!te )(?<!lhe )\b(?:ligue|liguem|ligar)\b|\b4043\W?0461\b", re.I)
+#: A família perguntou do telefone, ou de sábado (só por telefone, regra do colégio): ligar é a resposta.
+_PEDIU_TELEFONE = re.compile(r"telefone|\blig(?:ar|o|uei|a)\b|n[uú]mero|contato|s[aá]bado|\bquem (?:eu )?fal", re.I)
+
+
+def mandou_ligar_quem_avisou(texto: str, fala: str, situacao: dict, falas: str = "", ferramentas: str = "") -> bool:
+    """A mensagem de AGORA é o aviso, a equipe já recebeu, e a resposta manda ligar mesmo assim?
+
+    O aviso vale até a visita, e nesse meio-tempo ligar pode ser o certo: por isso só na mensagem do aviso,
+    e nunca quando a ferramenta do turno mandou ligar (limite de reagendamentos, agenda fora) ou quando a
+    conversa é sobre outro filho (a visita dele é por telefone)."""
+    from services.agenda_aviso import tipo_do_aviso
+
+    if not situacao.get("avisou") or situacao.get("ligar_e_o_certo"):
+        return False
+    if tipo_do_aviso(fala) in (None, "vem") or _MANDA_LIGAR.search(ferramentas or "") or "secretaria" in _limpo(ferramentas):
+        return False
+    if falou_de_outro_filho(falas, situacao):
+        return False
+    if re.search(r"s[aá]bado", texto or "", re.I) or _PEDIU_TELEFONE.search(fala or ""):
+        return False
+    return bool(_MANDA_LIGAR.search(texto or ""))
+
+
+MSG_NAO_MANDE_LIGAR = (
+    "(sistema) Você mandou a família ligar, mas a equipe JÁ FOI AVISADA pelo sistema. Refaça a resposta sem telefone e sem "
+    "mandar ligar: agradeça o aviso, diga que a equipe já foi avisada e siga a SITUAÇÃO DESTA FAMÍLIA." + _NAO_COMENTE
+)

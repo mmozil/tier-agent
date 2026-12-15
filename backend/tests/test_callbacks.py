@@ -1580,3 +1580,42 @@ def test_ligar_a_cadeia_nova_nao_muda_o_caminho_do_valor():
         passo, motivos = _vencido(msgs, 60.2, cfg=_cfg(bruta))
         assert passo == "tour", (passo, motivos)
         assert not any(k.startswith("sem_retorno") and v == "vencido" for k, v in motivos.items())
+
+
+# ─── 15/12/2026 — «não tem mais interesse» para quem perguntou o valor (conversa 3799) ───
+
+
+def _cfg_sem_retorno():
+    bruto = json.loads(json.dumps(CCDA))
+    passo = next(p for p in bruto["passos"] if p["id"] == "sem_retorno")
+    passo["pular_se_contato_disse"] = ["valor", "mensalidade", "unidade", "meu filho"]
+    return _cfg(bruto), _cfg(CCDA)
+
+
+@pytest.mark.parametrize(
+    ("fala", "sai"),
+    [
+        ("Quero saber se vocês têm unidade aqui, qual é o valor da mensalidade? Meu filho tem seis anos.", False),
+        ("Olá! Posso ter mais informações sobre isso?", True),
+        ("Olá, cheguei através do botão de WhatsApp no Google e gostaria de tirar dúvidas sobre matrícula.", True),
+        ("1. Período Integral", True),
+    ],
+)
+def test_quem_fez_pergunta_de_verdade_nao_ouve_que_perdeu_o_interesse(fala, sai):
+    nova, antiga = _cfg_sem_retorno()
+    saud = "Oi meu nome é Nathalia trabalho no relacionamento com os pais aqui no CCDA. Para qual ano vc gostaria de informações?"
+    msgs = [_m("user", fala, 0), _m("assistant", saud, 1), _cb("saudacao_1", saud, 61), _cb("saudacao_2", saud, 121)]
+    enviados = {p: C.Envio("enviado", T0 + timedelta(minutes=m)) for p, m in (("saudacao_1", 61), ("saudacao_2", 121))}
+    atraso = next(p.atraso_min for p in nova.passos if p.id == "sem_retorno")
+    passo, motivos = _vencido(msgs, 121 + atraso, enviados, nova)
+    assert (passo == "sem_retorno") is sai
+    if not sai:
+        assert motivos["sem_retorno"] == "contato_disse"
+        assert _vencido(msgs, 121 + atraso, enviados, antiga)[0] == "sem_retorno"  # sem a opção, sai como antes
+
+
+def test_pular_se_contato_disse_invalido_derruba_o_passo():
+    bruto = json.loads(json.dumps(CCDA))
+    next(p for p in bruto["passos"] if p["id"] == "sem_retorno")["pular_se_contato_disse"] = []
+    cfg, erros = C.carregar_config(bruto)
+    assert "sem_retorno" not in [p.id for p in cfg.passos] and any("pular_se_contato_disse" in e for e in erros)
