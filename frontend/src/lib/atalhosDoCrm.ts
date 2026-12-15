@@ -15,6 +15,8 @@ export type CardDoContato = {
   numero: string | null;
   funil: string | null;
   etapa: string | null;
+  /** Funil de campanha: a visita não se pendura nele. O CRM antigo não manda o campo. */
+  campanha?: boolean;
 };
 
 type Acao = "abrir-card" | "agendar-visita";
@@ -54,7 +56,15 @@ export function pedirAoCrm(
       ...dados,
       // Sem nome, a conversa mostra o próprio número: isso não é nome de ninguém.
       nome: /\p{L}/u.test(dados.nome) ? dados.nome : "",
-      cards: dados.cards.map(({ id, titulo, situacao, numero, funil, etapa }) => ({ id, titulo, situacao, numero, funil, etapa })),
+      cards: dados.cards.map(({ id, titulo, situacao, numero, funil, etapa, campanha }) => ({
+        id,
+        titulo,
+        situacao,
+        numero,
+        funil,
+        etapa,
+        campanha: campanha === true,
+      })),
     },
     alvo,
   );

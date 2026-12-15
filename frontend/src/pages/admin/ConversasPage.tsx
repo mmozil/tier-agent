@@ -1665,12 +1665,22 @@ export default function ConversasPage() {
       if (abertaRef.current !== c.id) return; // trocou de conversa enquanto o CRM respondia
       const cards = data.cards || [];
       const telefone = telefoneParaOCrm(c);
+      // «Enviar para CRM» só aparece enquanto a conversa não aponta para um card: não mandar clicar no que não está na tela.
+      const sumiu = Boolean(c.crm_opportunity_id);
       if (acao === "abrir-card" && cards.length === 0) {
-        toast.error("Esta conversa ainda não tem card. Clique em «Enviar para CRM» para criar.");
+        toast.error(
+          sumiu
+            ? "O card desta conversa não está mais no CRM. Em «Agendar visita» nasce um novo."
+            : "Esta conversa ainda não tem card. Clique em «Enviar para CRM» para criar.",
+        );
         return;
       }
-      if (acao === "agendar-visita" && !telefone && !cards.some((x) => x.situacao === "ABERTA")) {
-        toast.error("Esta conversa ainda não tem card aberto, e o número não aparece aqui. Clique em «Enviar para CRM» e depois agende.");
+      if (acao === "agendar-visita" && !telefone && !cards.some((x) => x.situacao === "ABERTA" && !x.campanha)) {
+        toast.error(
+          sumiu
+            ? "Esta família não tem card aberto, e o número não aparece aqui. Marque pelo Calendário, em «Novo agendamento»."
+            : "Esta conversa ainda não tem card aberto, e o número não aparece aqui. Clique em «Enviar para CRM» e depois agende.",
+        );
         return;
       }
       pedirAoCrm(acao, { conversa: c.id, telefone, nome: nomeDaConversa(c), cards });
