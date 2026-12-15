@@ -214,6 +214,23 @@ def test_nao_vem_segue_com_a_remarcacao():
     assert "horarios_para_remarcar" in s["texto"] and "JÁ FOI AVISADA" in s["texto"] and "cancelar" in s["texto"]
 
 
+def test_cancelou_a_ia_tenta_reagendar_uma_vez_so():
+    """Pedido do Augusto, 15/12: «você deseja reagendar uma nova visita?» antes de encerrar; se não quiser, encerra."""
+    texto = _sit(AVISOU)["texto"]
+    assert "Você deseja reagendar uma nova visita?" in texto and "UMA vez só" in texto and "não insista" in texto
+    assert "segunda visita" in texto  # não briga com o «não ofereça outra visita» do bloco da visita
+
+
+@pytest.mark.parametrize("motivo", ["segundo_reagendamento", "desfecho_pendente", "telefone_ambiguo", "card_fechado"])
+def test_quem_a_ia_nao_pode_remarcar_nao_ouve_a_pergunta(motivo):
+    texto = _sit({**SEGUNDA, "motivo": motivo, "pode_remarcar": False, "aviso": "nao_vem"})["texto"]
+    assert "deseja reagendar" not in texto and "Agradeça o aviso" in texto and "não insista" in texto
+
+
+def test_atraso_nao_vira_reagendamento():
+    assert "deseja reagendar" not in _sit(ATRASADA)["texto"]
+
+
 def test_segundo_reagendamento_continua_por_telefone_so_para_outro_dia():
     """Regra do Augusto de 10/12: a segunda remarcação é com a secretaria. Só avisar, não."""
     s = _sit({**SEGUNDA, "aviso": "nao_vem"})

@@ -287,10 +287,25 @@ def _linhas_do_aviso(info: dict) -> list[str]:
     if aviso == "nao_vem":
         linhas = [
             f"Ela avisou que não consegue vir, ou que quer mudar, a visita de {quando}, e a equipe JÁ FOI AVISADA pelo "
-            "sistema. Agradeça o aviso e NÃO mande ligar na secretaria para avisar nem para cancelar. Se ela só quer "
-            "cancelar, não insista: diga que a equipe já sabe e que é só chamar aqui quando quiser marcar de novo. Se "
-            "ela disser que agora consegue vir, confirme a visita."
+            "sistema. NÃO mande ligar na secretaria para avisar nem para cancelar. Se ela disser que agora consegue vir, "
+            "confirme a visita."
         ]
+        if info.get("pode_remarcar"):
+            # 15/12/2026 (Augusto): cancelou, a IA tenta reagendar antes de encerrar. Antes ela só agradecia.
+            linhas.append(
+                "Tente REAGENDAR antes de encerrar, ainda nesta resposta, se ela não disse o dia que prefere nem que não "
+                "quer outro: chame horarios_para_remarcar, agradeça o aviso, pergunte «Você deseja reagendar uma nova "
+                "visita?» e já ofereça os horários que vieram. É a mesma visita em outro dia, não uma segunda visita."
+            )
+            linhas.append(
+                "Faça essa pergunta UMA vez só na conversa. Se ela não quiser, não souber ainda ou só quiser cancelar, não "
+                "insista: diga que a equipe já sabe e que é só chamar aqui quando quiser marcar de novo."
+            )
+        else:
+            linhas.append(
+                "Agradeça o aviso. Se ela só quer cancelar, não insista: diga que a equipe já sabe e que é só chamar aqui "
+                "quando quiser marcar de novo."
+            )
         if info.get("motivo") == "segundo_reagendamento":
             linhas.append("Só se ela quiser marcar OUTRO dia vale a mensagem do segundo reagendamento (ligar na secretaria).")
         return linhas

@@ -7,7 +7,7 @@ import {
   AtSign, Users, Clock, Hourglass, Tag, ChevronDown, PanelRightClose, PanelRightOpen, PanelLeftClose, PanelLeftOpen, Search, Zap,
   Paperclip, ExternalLink, ArrowUpRight, Copy, GraduationCap, UserPlus, Smartphone, Mic, FileText,
   CalendarDays, Columns2, Layers, Phone, Pin, PinOff, EllipsisVertical, ListChecks, Square, SquareCheck, Reply, Pencil, Download,
-  Forward, Ban, Star, StarOff,
+  Forward, Ban, Star, StarOff, CalendarPlus, IdCard,
 } from "lucide-react";
 import { pedirLigacao } from "@/components/inbox/LigacoesWhatsApp";
 
@@ -25,6 +25,7 @@ import NumeroNaLateral, { tituloComNumero, type InfoNumero } from "@/components/
 import { MenuDaConversa, type AcaoDaConversa } from "@/components/inbox/MenuDaConversa";
 import EncaminharMensagem, { type DestinoDeEncaminhar, type ResultadoDeEncaminhar } from "@/components/inbox/EncaminharMensagem";
 import { usePresenca } from "@/lib/presenca";
+import { atalhosLigados, pedirAoCrm, telefoneParaOCrm, type CardDoContato } from "@/lib/atalhosDoCrm";
 import { BordaArrastavel, useLarguraArrastavel } from "@/components/inbox/BordaArrastavel";
 import { BOTAO_COMPOSITOR, EmojiBotao, tempo, useGravadorVoz } from "@/components/inbox/Compositor";
 import { Button, btnPrimary, iconBtn, EmptyHint, SkeletonBar, FC, Select, campoCls, rotuloCls, useConfirmar } from "@/components/ds/fc";
@@ -1652,6 +1653,34 @@ export default function ConversasPage() {
     }
   }
 
+  // 15/12/2026 (CCDA, Augusto): «ir direto para a agenda de dentro da conversa» e «abrir o card e voltar». Os cards são
+  // lidos no clique: a conversa aberta há uma hora pode ter ganhado card agora há pouco.
+  const [comAtalhos] = useState(atalhosLigados);
+  const [pedindoAoCrm, setPedindoAoCrm] = useState<"abrir-card" | "agendar-visita" | null>(null);
+  async function irAoCrm(acao: "abrir-card" | "agendar-visita", c: Conversation) {
+    if (pedindoAoCrm) return;
+    setPedindoAoCrm(acao);
+    try {
+      const { data } = await api.get<{ disponivel: boolean; cards: CardDoContato[] }>(`/conversations/${c.id}/crm/tarefas`);
+      if (abertaRef.current !== c.id) return; // trocou de conversa enquanto o CRM respondia
+      const cards = data.cards || [];
+      const telefone = telefoneParaOCrm(c);
+      if (acao === "abrir-card" && cards.length === 0) {
+        toast.error("Esta conversa ainda não tem card. Clique em «Enviar para CRM» para criar.");
+        return;
+      }
+      if (acao === "agendar-visita" && !telefone && !cards.some((x) => x.situacao === "ABERTA")) {
+        toast.error("Esta conversa ainda não tem card aberto, e o número não aparece aqui. Clique em «Enviar para CRM» e depois agende.");
+        return;
+      }
+      pedirAoCrm(acao, { conversa: c.id, telefone, nome: nomeDaConversa(c), cards });
+    } catch (e) {
+      toast.error(erroDaApi(e) || "Não consegui falar com o CRM. Tente de novo.");
+    } finally {
+      setPedindoAoCrm(null);
+    }
+  }
+
   async function saveTags(convId: number, tags: string[]) {
     const norm: string[] = [];
     for (const t of tags) {
@@ -3194,6 +3223,18 @@ export default function ConversasPage() {
                     ))}
                   </select>
                 )}
+                {comAtalhos && (
+                  <Button variant="secondary" size="sm" onClick={() => void irAoCrm("agendar-visita", openConv)} disabled={pedindoAoCrm !== null} title="Marcar ou remarcar a visita desta família">
+                    <CalendarPlus className="w-3.5 h-3.5" /> Agendar visita
+                  </Button>
+                )}
+                {comAtalhos && (
+                  <Button variant="secondary" size="sm" onClick={() => void irAoCrm("abrir-card", openConv)} disabled={pedindoAoCrm !== null} title="Abrir o card desta família sem sair da conversa">
+                    <IdCard className="w-3.5 h-3.5" /> Abrir card
+                  </Button>
+                )}
+                {/* Com «Abrir card» ao lado, o «No CRM ✓» apagado só ocupava lugar. */}
+                {!(comAtalhos && openConv.crm_opportunity_id) && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -3207,6 +3248,7 @@ export default function ConversasPage() {
                 >
                   <UserPlus className="w-3.5 h-3.5" /> {openConv.crm_opportunity_id ? "No CRM ✓" : "Enviar para CRM"}
                 </Button>
+                )}
                 {openConv.status !== "closed" && (
                   <Button variant="secondary" size="sm" onClick={() => changeStatus(openConv.id, "resolve")}>
                     <CheckCircle2 className="w-3.5 h-3.5" /> Resolver
