@@ -112,6 +112,7 @@ _QUER_MUDAR = re.compile(
     r"\b(?:mudar|trocar|adiar|transferir|alterar|antecipar) (?:\w+ ){0,4}?(?:visita|horario|data|dia|hora|amanha|segunda|terca|"
     rf"quarta|quinta|sexta)\b{_DA_ESCOLA}|"
     r"\badiar\b(?! (?:a |o )?(?:matric|pagament))|\bdesist(?:i|o|ir|imos|iu) d[ae] visita\b|"
+    r"\bnao (?:quero|queremos|vou querer|vamos querer|tenho interesse|temos interesse) mais (?:\w+ ){0,3}visita\b|"
     r"\bdeixar para (?:amanha|segunda|terca|quarta|quinta|sexta|semana|a semana|dia \d)|"
     r"\bpassar (?:(?:a |nossa |minha )?visita )?para (?:o |a )?(?:outr|amanha|segunda|terca|quarta|quinta|sexta|dia \d|proxim|as \d)|"
     r"\b(?:ser|ir|vou|vamos|marcar|deixar|fica|ficar|agendar) (?:depois )?(?:para |em )?(?:um )?outro (?:dia|horario)\b"

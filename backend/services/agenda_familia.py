@@ -291,15 +291,17 @@ def _linhas_do_aviso(info: dict) -> list[str]:
             "confirme a visita."
         ]
         if info.get("pode_remarcar"):
-            # 15/12/2026 (Augusto): cancelou, a IA tenta reagendar antes de encerrar. Antes ela só agradecia.
+            # 15/12/2026 (Augusto): cancelou, a IA tenta reagendar antes de encerrar. 🚨 Ensaio do mesmo dia: com
+            # «se só quiser cancelar, não insista» no texto, «quero cancelar a visita» voltou a ser só despedida.
             linhas.append(
-                "Tente REAGENDAR antes de encerrar, ainda nesta resposta, se ela não disse o dia que prefere nem que não "
-                "quer outro: chame horarios_para_remarcar, agradeça o aviso, pergunte «Você deseja reagendar uma nova "
-                "visita?» e já ofereça os horários que vieram. É a mesma visita em outro dia, não uma segunda visita."
+                "Mesmo que ela só tenha pedido para CANCELAR, tente REAGENDAR antes de encerrar, ainda nesta resposta (vale "
+                "mais que a regra de só dizer que a equipe já sabe): chame horarios_para_remarcar e então, numa mensagem só, "
+                "agradeça o aviso, pergunte «Você deseja reagendar uma nova visita?» e ofereça os horários que vieram. É a "
+                "mesma visita em outro dia, não uma segunda visita. Se ela já disse o dia que prefere, consulte esse dia."
             )
             linhas.append(
-                "Faça essa pergunta UMA vez só na conversa. Se ela não quiser, não souber ainda ou só quiser cancelar, não "
-                "insista: diga que a equipe já sabe e que é só chamar aqui quando quiser marcar de novo."
+                "Faça essa pergunta UMA vez só na conversa. Se você já perguntou, ou se ela já disse que não quer outro dia, "
+                "não insista: diga que a equipe já sabe e que é só chamar aqui quando quiser marcar de novo."
             )
         else:
             linhas.append(

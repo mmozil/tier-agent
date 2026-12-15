@@ -53,6 +53,7 @@ REVISOR = {
         "Vou agendar depois para outro dia", "Hoje não vai dar, mas eu vou na semana que vem",
         "não vai dar hoje mas eu vou te avisar", "pode já cancelar", "já remarca pra amanhã", "Preciso adiar", "não conseguirei",
         "desisti da visita", "podemos deixar pra amanhã?", "gostaria de saber se consigo remarcar", "se puder remarcar agradeço",
+        "não quero mais a visita", "Não quero mais fazer a visita, obrigada", "cancela pra mim",
     ],
     "vem": ["vou conseguir ir hoje", "consegui ir sim"],
     "atraso": [
@@ -74,6 +75,7 @@ REVISOR = {
         "Não vou poder conversar agora", "Dá pra mudar o horário da aula depois?", "Tem muito trânsito nessa região?",
         "Ele está atrasado na leitura", "não vou conseguir mandar os documentos hoje", "Não vou conseguir, está muito caro",
         "já remarquei, obrigada", "não vou me atrasar", "boleto atrasado",
+        "não quero marcar visita agora, só os valores", "não quero mais receber mensagem",
     ],
 }
 
@@ -218,6 +220,8 @@ def test_cancelou_a_ia_tenta_reagendar_uma_vez_so():
     """Pedido do Augusto, 15/12: «você deseja reagendar uma nova visita?» antes de encerrar; se não quiser, encerra."""
     texto = _sit(AVISOU)["texto"]
     assert "Você deseja reagendar uma nova visita?" in texto and "UMA vez só" in texto and "não insista" in texto
+    # Ensaio com o modelo: sem isto, «quero cancelar a visita» era só despedida.
+    assert "só tenha pedido para CANCELAR" in texto
     assert "segunda visita" in texto  # não briga com o «não ofereça outra visita» do bloco da visita
 
 
