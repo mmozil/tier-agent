@@ -136,7 +136,8 @@ async def test_grava_em_sessao_propria_com_commit(monkeypatch):
     _troca_sessao(monkeypatch, sessao)
     await _gravar_baloes(51263, ["um", "dois"])
     assert sessao.commits == 1
-    (stmt,) = sessao.executados
+    trava, stmt = sessao.executados
+    assert "lock_timeout" in str(trava)  # não espera para sempre por trava na linha
     params = stmt.compile(dialect=postgresql.dialect()).params
     assert stmt.table.name == "ta_message_log"
     assert params["baloes_json"] == ["um", "dois"]

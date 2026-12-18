@@ -763,6 +763,8 @@ async def _gravar_baloes(log_id: int | None, baloes: list[str]) -> None:
         from core.db import db_context
 
         async with db_context() as s:
+            # Nunca espera para sempre por uma trava na linha: sem os balões a tela só volta ao bloco único.
+            await s.execute(sa_text("SET LOCAL lock_timeout = '2s'"))
             await s.execute(update(TaMessageLog).where(TaMessageLog.id == log_id).values(baloes_json=list(baloes)))
             await s.commit()
     except Exception:  # noqa: BLE001 — sem isto a tela volta ao bloco único; o atendimento não para

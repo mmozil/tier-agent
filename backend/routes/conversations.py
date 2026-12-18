@@ -124,6 +124,11 @@ class MessageOut(BaseModel):
     # Solto de propósito: um item fora do padrão (carga manual, reconstrução) não derruba a conversa; a tela filtra
     baloes_json: list | None = None
 
+    @field_validator("baloes_json", mode="before")
+    @classmethod
+    def _baloes_so_lista(cls, v):
+        return v if isinstance(v, list) else None
+
     model_config = {"from_attributes": True}
 
 

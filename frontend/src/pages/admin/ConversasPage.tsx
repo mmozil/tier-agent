@@ -3552,7 +3552,9 @@ export default function ConversasPage() {
                         />
                       )}
                     </div>
-                    <ChipsDeReacao reacoes={m.reacoes_json ?? null} lado={lado} />
+                    {/* Em vários balões, a NOSSA reação fica no 1º (é onde ela chega no celular) e a do contato no fim
+                        da resposta: o registro não guarda em qual balão ele reagiu, e o fim é onde ela já aparecia. */}
+                    <ChipsDeReacao reacoes={seguintes.length ? { nosso: m.reacoes_json?.nosso } : m.reacoes_json ?? null} lado={lado} />
                     {seguintes.map((t, k) => (
                       <div
                         key={`parte-${k}`}
@@ -3561,6 +3563,7 @@ export default function ConversasPage() {
                         {renderRich(t)}
                       </div>
                     ))}
+                    {seguintes.length > 0 && <ChipsDeReacao reacoes={{ contato: m.reacoes_json?.contato }} lado={lado} />}
                     <span className={`text-[10px] mt-1 px-1 flex items-center gap-1 ${FC.mut}`}>
                       {isAgent ? <><User className="w-2.5 h-2.5" /> {(m.member_id && m.member_id !== me?.member_id && members.find((x) => x.id === m.member_id)?.nome) || "Você"}</> : isUser ? null : <><Bot className="w-2.5 h-2.5" /> IA</>}
                       {fmtTime(m.created_at) && <span>{isUser ? "" : "· "}{fmtTime(m.created_at)}</span>}
