@@ -721,6 +721,32 @@ def _no_limite_da_api(text: str) -> list[str]:
     return partes
 
 
+# 18/12/2026 (CCDA, Augusto: «tem que ficar fiel ao WhatsApp») — a tela de Conversas mostrava a resposta num
+# bloco só, com o texto CRU do modelo, enquanto o contato recebia o texto limpo, formatado e dividido em balões.
+# Agora o envio grava o que saiu (`TaMessageLog.baloes_json`) e a tela desenha um balão por mensagem.
+def _texto_do_canal(texto: str | None, connector_kind: str) -> str:
+    """O acabamento que a resposta recebe antes de sair, na mesma ordem do envio."""
+    limpo = _sem_travessao(_sanitize_reply(texto or ""))
+    if connector_kind in ("whatsapp", "whatsapp_cloud"):
+        limpo = _format_for_whatsapp(limpo)
+    return limpo
+
+
+def _o_que_saiu(texto_limpo: str, baloes: list[str], connector_kind: str) -> list[str]:
+    """As mensagens que o envio manda, uma por item. Espelha o envio: webchat, ou divisão com um balão (ou
+    nenhum), vai inteiro numa mensagem; senão, uma por balão."""
+    if connector_kind == "webchat" or len(baloes) <= 1:
+        return [texto_limpo] if (texto_limpo or "").strip() else []
+    return list(baloes)
+
+
+def baloes_como_sairam(texto: str | None, connector_kind: str, max_baloes: int = 1) -> list[str]:
+    """Os balões de uma resposta pelas MESMAS regras do envio, a partir do texto gravado (`content`). Para as
+    respostas gravadas antes de 18/12/2026, que não guardaram o que saiu."""
+    limpo = _texto_do_canal(texto, connector_kind)
+    return _o_que_saiu(limpo, _baloes_do_canal(limpo, connector_kind, max_baloes=max_baloes), connector_kind)
+
+
 async def resolve_connector_by_instance(
     db: AsyncSession, kind: str, instance_id: str
 ) -> TaConnector | None:
@@ -2266,7 +2292,7 @@ async def handle_inbound_message(
     ] or None
 
     # Log resposta do assistant
-    await log_message(
+    _log_id_resposta = await log_message(
         db,
         conversation_id=conv.id,
         tenant_id=agent.tenant_id,
@@ -2286,12 +2312,11 @@ async def handle_inbound_message(
     _cron.marca("registro")
 
     # Envia resposta de volta no canal
+    _enviados: list[str] = []
     try:
         connector_impl = registry.get(connector_kind)
         cfg = ConnectorConfig(data=json.loads(decrypt(connector.config_json_enc)))
-        _clean = _sem_travessao(_sanitize_reply(_texto_resposta))
-        if connector_kind in ("whatsapp", "whatsapp_cloud"):
-            _clean = _format_for_whatsapp(_clean)
+        _clean = _texto_do_canal(_texto_resposta, connector_kind)
         _bubbles = _baloes_do_canal(
             _clean,
             connector_kind,
@@ -2299,6 +2324,7 @@ async def handle_inbound_message(
             if connector_kind in _CANAIS_COBRADOS_POR_MENSAGEM
             else 1,
         )
+        _enviados = _o_que_saiu(_clean, _bubbles, connector_kind)  # o mesmo critério do envio, logo abaixo
         # Sem delay aditivo aqui: o timing humano (pausa de leitura + '…digitando'
         # enquanto o LLM gera) é feito no handler do webhook, antes desta etapa.
         # Exceção (13/11/2026, CCDA): agente com «digitando» mínimo configurado completa o
@@ -2347,6 +2373,16 @@ async def handle_inbound_message(
         _saude.ok(f"envio:{connector.id}")
     except Exception:  # noqa: BLE001
         pass
+
+    # 18/12/2026 — o que saiu fica no registro da resposta: a tela de Conversas desenha um balão por mensagem
+    # enviada, com o texto que o contato recebeu. Gravado no commit do turno, como o próprio registro.
+    if _log_id_resposta and _enviados:
+        try:
+            _registro = await db.get(TaMessageLog, _log_id_resposta)
+            if _registro is not None:
+                _registro.baloes_json = _enviados
+        except Exception:  # noqa: BLE001 — sem isto a tela volta ao bloco único; o atendimento não para
+            logger.warning("baloes: não gravei o que saiu log=%s", _log_id_resposta, exc_info=True)
 
     # Espelho em TEMPO REAL pro Hovio Pet (se o agente estiver conectado a um petshop).
     # Fire-and-forget — não bloqueia. O job periódico (60s) fica só como backstop.

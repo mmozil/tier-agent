@@ -430,6 +430,10 @@ class TaMessageLog(Base):
     apagada_por: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 09/12/2026 — saiu pelo «Encaminhar» do painel (o balão mostra «Encaminhada»). Runtime DDL.
     encaminhada: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # 18/12/2026 (CCDA, Augusto) — a resposta da IA como SAIU no canal: um texto por mensagem enviada, já
+    # limpo e formatado. `content` guarda o texto cru do modelo (é o que vai no histórico da IA); a tela
+    # de Conversas desenha um balão por item daqui, para ficar igual ao WhatsApp. Runtime DDL, nullable.
+    baloes_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
 
 

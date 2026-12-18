@@ -120,6 +120,8 @@ class MessageOut(BaseModel):
     apagada_em: datetime | None = None
     apagada_por: dict | None = None
     encaminhada: bool | None = None
+    # 18/12/2026 — a resposta da IA como saiu no canal: a tela desenha um balão por item (igual ao WhatsApp)
+    baloes_json: list[str] | None = None
 
     model_config = {"from_attributes": True}
 

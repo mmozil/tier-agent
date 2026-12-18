@@ -268,6 +268,17 @@ interface Message {
   apagada_por?: { member_id?: number | null; nome?: string | null; em?: string } | null;
   /** 09/12/2026 — chegou aqui pelo «Encaminhar» do painel. */
   encaminhada?: boolean | null;
+  /** 18/12/2026 — a resposta da IA como saiu no WhatsApp: um texto por mensagem enviada, já formatado. */
+  baloes_json?: string[] | null;
+}
+
+/** 18/12/2026 (CCDA, Augusto: «tem que ficar fiel ao WhatsApp») — o que a resposta da IA mostra: as mensagens
+ *  que de fato saíram (`baloes_json`), uma por balão. Sem elas (resposta antiga, editada ou apagada), o texto
+ *  gravado, inteiro, como antes. */
+function baloesDaResposta(m: Message): string[] | null {
+  if (m.role !== "assistant" || m.editada_em || m.apagada_em || !Array.isArray(m.baloes_json)) return null;
+  const textos = m.baloes_json.filter((t): t is string => typeof t === "string" && t.trim() !== "");
+  return textos.length ? textos : null;
 }
 
 /** O WhatsApp aceita apagar para todos até ~2 dias e 12 h; o corte do servidor é 48 h (`JANELA_APAGAR`). */
@@ -3436,8 +3447,23 @@ export default function ConversasPage() {
                 }
                 const lado = isUser ? "esquerda" : "direita";
                 const cit = m.citacao_json;
+                // 18/12/2026 — resposta da IA dividida no envio: um balão por mensagem que saiu, como o contato
+                // viu. As de cima são só texto; a última é o balão da linha (menu, reações, tiques, horário).
+                const partes = baloesDaResposta(m);
+                const anteriores = partes ? partes.slice(0, -1) : [];
+                const textoDoBalao = partes ? partes[partes.length - 1] : m.content;
                 return (
                   <div key={m.id} id={`msg-${m.id}`} className={`flex flex-col ${isUser ? "items-start" : "items-end"}`}>
+                    {anteriores.map((t, k) => (
+                      <div
+                        key={`parte-${k}`}
+                        className={`max-w-[78%] mb-1 px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words shadow-[0_1px_1px_rgba(0,0,0,0.04)] rounded-2xl ${
+                          k === 0 ? "rounded-tr-md" : ""
+                        } bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`}
+                      >
+                        {renderRich(t)}
+                      </div>
+                    ))}
                     <div
                       // Botão direito = menu da mensagem (09/12/2026). Link, vídeo/áudio e o editor aberto seguem com
                       // o menu do navegador (nova aba, controles, corretor); Shift+direito também. A FOTO abre o nosso
@@ -3459,7 +3485,7 @@ export default function ConversasPage() {
                           ? `rounded-2xl rounded-tl-md bg-white dark:bg-[#16191f] border ${FC.hair} ${FC.ink}`
                           : isAgent
                             ? "rounded-2xl rounded-tr-md bg-[#003083] text-white dark:bg-[#5b9bff] dark:text-[#0c0e12]"
-                            : `rounded-2xl rounded-tr-md bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`
+                            : `rounded-2xl ${anteriores.length ? "" : "rounded-tr-md"} bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`
                       }`}
                     >
                       {editandoId === m.id && openConv ? (
@@ -3509,7 +3535,7 @@ export default function ConversasPage() {
                               />
                             )}
                             <MidiaDaMensagem midia={media} escuro={isAgent} />
-                            {showText ? renderRich(m.content!) : !m.content && media.length === 0 ? <span className="opacity-60 italic">[sem texto]</span> : null}
+                            {showText ? renderRich(textoDoBalao || m.content!) : !m.content && media.length === 0 ? <span className="opacity-60 italic">[sem texto]</span> : null}
                             </div>
                           </>
                         );
