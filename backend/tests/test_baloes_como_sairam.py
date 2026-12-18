@@ -5,8 +5,13 @@ mensagem que saiu. O envio grava `_o_que_saiu(...)`; as respostas antigas são r
 O texto principal é o da conversa real do vídeo (17/12, 2º ano do Médio + 7º + 3º, irmãos), sem o nome da família.
 """
 
+from contextlib import asynccontextmanager
+
+from sqlalchemy.dialects import postgresql
+
 from services.agent_runtime import (
     _baloes_do_canal,
+    _gravar_baloes,
     _format_for_whatsapp,
     _o_que_saiu,
     _sanitize_reply,
@@ -93,3 +98,60 @@ def test_o_que_saiu_espelha_o_envio():
     assert _o_que_saiu("a\n\nb", [], "whatsapp_cloud") == ["a\n\nb"]
     assert _o_que_saiu("a\n\nb", ["a", "b"], "webchat") == ["a\n\nb"]
     assert _o_que_saiu("a\n\nb", ["a", "b"], "whatsapp_cloud") == ["a", "b"]
+
+
+# ── Gravação (revisão de 18/12/2026): o registro já foi gravado pelo log_message e quem chama o turno fecha a
+# sessão SEM commit — então os balões vão numa sessão própria, com commit próprio, e nunca derrubam o turno.
+
+
+class _SessaoFalsa:
+    def __init__(self, falha: bool = False):
+        self.executados, self.commits, self.falha = [], 0, falha
+
+    async def execute(self, stmt):
+        if self.falha:
+            raise RuntimeError("banco fora")
+        self.executados.append(stmt)
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _troca_sessao(monkeypatch, sessao):
+    import core.db
+
+    abertas = []
+
+    @asynccontextmanager
+    async def _ctx():
+        abertas.append(sessao)
+        yield sessao
+
+    monkeypatch.setattr(core.db, "db_context", _ctx)
+    return abertas
+
+
+async def test_grava_em_sessao_propria_com_commit(monkeypatch):
+    sessao = _SessaoFalsa()
+    _troca_sessao(monkeypatch, sessao)
+    await _gravar_baloes(51263, ["um", "dois"])
+    assert sessao.commits == 1
+    (stmt,) = sessao.executados
+    params = stmt.compile(dialect=postgresql.dialect()).params
+    assert stmt.table.name == "ta_message_log"
+    assert params["baloes_json"] == ["um", "dois"]
+    assert 51263 in params.values()
+
+
+async def test_sem_registro_ou_sem_balao_nao_abre_sessao(monkeypatch):
+    abertas = _troca_sessao(monkeypatch, _SessaoFalsa())
+    await _gravar_baloes(None, ["um"])
+    await _gravar_baloes(7, [])
+    assert abertas == []
+
+
+async def test_banco_fora_nao_derruba_o_turno(monkeypatch):
+    sessao = _SessaoFalsa(falha=True)
+    _troca_sessao(monkeypatch, sessao)
+    await _gravar_baloes(7, ["um"])  # não levanta
+    assert sessao.commits == 0

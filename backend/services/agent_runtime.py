@@ -747,6 +747,28 @@ def baloes_como_sairam(texto: str | None, connector_kind: str, max_baloes: int =
     return _o_que_saiu(limpo, _baloes_do_canal(limpo, connector_kind, max_baloes=max_baloes), connector_kind)
 
 
+async def _gravar_baloes(log_id: int | None, baloes: list[str]) -> None:
+    """Grava no registro da resposta os balões que saíram.
+
+    🚨 Sessão PRÓPRIA, nunca o `db` do turno: o registro já foi gravado pelo `log_message` (que dá commit
+    sozinho) e quem chama o turno fecha a sessão SEM commit — marcar o atributo no `db` do turno se perdia
+    na maioria das conversas (revisão de 18/12/2026). E `commit`/`rollback` no `db` do turno expira
+    `agent`/`connector`/`conv`, que o resto do turno ainda lê (`MissingGreenlet`, ver `_log_deterministic_turn`).
+    """
+    if not log_id or not baloes:
+        return
+    try:
+        from sqlalchemy import update
+
+        from core.db import db_context
+
+        async with db_context() as s:
+            await s.execute(update(TaMessageLog).where(TaMessageLog.id == log_id).values(baloes_json=list(baloes)))
+            await s.commit()
+    except Exception:  # noqa: BLE001 — sem isto a tela volta ao bloco único; o atendimento não para
+        logger.warning("baloes: não gravei o que saiu log=%s", log_id, exc_info=True)
+
+
 async def resolve_connector_by_instance(
     db: AsyncSession, kind: str, instance_id: str
 ) -> TaConnector | None:
@@ -2313,6 +2335,7 @@ async def handle_inbound_message(
 
     # Envia resposta de volta no canal
     _enviados: list[str] = []
+    _ja_sairam: list[str] = []  # balões que já saíram, quando o envio cai no meio
     try:
         connector_impl = registry.get(connector_kind)
         cfg = ConnectorConfig(data=json.loads(decrypt(connector.config_json_enc)))
@@ -2350,10 +2373,13 @@ async def handle_inbound_message(
                 await connector_impl.send(
                     cfg, OutboundMessage(external_chat_id=external_chat_id, content=_b)
                 )
+                _ja_sairam.append(_b)
                 if _i < len(_bubbles) - 1:
                     await _asyncio.sleep(1.2)  # pausa natural entre balões
     except Exception as e:
         logger.exception("Falha enviando resposta agent=%s channel=%s", agent.id, connector_kind)
+        if _ja_sairam:  # o contato recebeu parte da resposta: a tela mostra só o que chegou
+            await _gravar_baloes(_log_id_resposta, _ja_sairam)
         try:  # 09/12/2026 — resposta gerada que não sai vira aviso (services/saude.py)
             from services import saude as _saude
 
@@ -2375,14 +2401,8 @@ async def handle_inbound_message(
         pass
 
     # 18/12/2026 — o que saiu fica no registro da resposta: a tela de Conversas desenha um balão por mensagem
-    # enviada, com o texto que o contato recebeu. Gravado no commit do turno, como o próprio registro.
-    if _log_id_resposta and _enviados:
-        try:
-            _registro = await db.get(TaMessageLog, _log_id_resposta)
-            if _registro is not None:
-                _registro.baloes_json = _enviados
-        except Exception:  # noqa: BLE001 — sem isto a tela volta ao bloco único; o atendimento não para
-            logger.warning("baloes: não gravei o que saiu log=%s", _log_id_resposta, exc_info=True)
+    # enviada, com o texto que o contato recebeu.
+    await _gravar_baloes(_log_id_resposta, _enviados)
 
     # Espelho em TEMPO REAL pro Hovio Pet (se o agente estiver conectado a um petshop).
     # Fire-and-forget — não bloqueia. O job periódico (60s) fica só como backstop.

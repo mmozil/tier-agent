@@ -2090,7 +2090,7 @@ export default function ConversasPage() {
         rotulo: selecao ? "Copiar seleção" : "Copiar",
         fazer: () => {
           navigator.clipboard
-            .writeText(selecao || texto)
+            .writeText(selecao || baloesDaResposta(m)?.join("\n\n") || texto)
             .then(() => toast.success("Copiado"))
             .catch(() => toast.error("Não consegui copiar"));
         },
@@ -3448,22 +3448,14 @@ export default function ConversasPage() {
                 const lado = isUser ? "esquerda" : "direita";
                 const cit = m.citacao_json;
                 // 18/12/2026 — resposta da IA dividida no envio: um balão por mensagem que saiu, como o contato
-                // viu. As de cima são só texto; a última é o balão da linha (menu, reações, tiques, horário).
+                // viu. O PRIMEIRO é o balão da linha (menu, reação, citação): no WhatsApp a reação e a citação feitas
+                // pelo painel vão para a primeira mensagem (`entrega_whatsapp.wamid_por_mensagem`). Os seguintes vêm
+                // logo abaixo, só texto; o horário e os tiques fecham o grupo.
                 const partes = baloesDaResposta(m);
-                const anteriores = partes ? partes.slice(0, -1) : [];
-                const textoDoBalao = partes ? partes[partes.length - 1] : m.content;
+                const seguintes = partes ? partes.slice(1) : [];
+                const textoDoBalao = partes ? partes[0] : m.content;
                 return (
                   <div key={m.id} id={`msg-${m.id}`} className={`flex flex-col ${isUser ? "items-start" : "items-end"}`}>
-                    {anteriores.map((t, k) => (
-                      <div
-                        key={`parte-${k}`}
-                        className={`max-w-[78%] mb-1 px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words shadow-[0_1px_1px_rgba(0,0,0,0.04)] rounded-2xl ${
-                          k === 0 ? "rounded-tr-md" : ""
-                        } bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`}
-                      >
-                        {renderRich(t)}
-                      </div>
-                    ))}
                     <div
                       // Botão direito = menu da mensagem (09/12/2026). Link, vídeo/áudio e o editor aberto seguem com
                       // o menu do navegador (nova aba, controles, corretor); Shift+direito também. A FOTO abre o nosso
@@ -3485,7 +3477,7 @@ export default function ConversasPage() {
                           ? `rounded-2xl rounded-tl-md bg-white dark:bg-[#16191f] border ${FC.hair} ${FC.ink}`
                           : isAgent
                             ? "rounded-2xl rounded-tr-md bg-[#003083] text-white dark:bg-[#5b9bff] dark:text-[#0c0e12]"
-                            : `rounded-2xl ${anteriores.length ? "" : "rounded-tr-md"} bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`
+                            : `rounded-2xl rounded-tr-md bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`
                       }`}
                     >
                       {editandoId === m.id && openConv ? (
@@ -3561,6 +3553,14 @@ export default function ConversasPage() {
                       )}
                     </div>
                     <ChipsDeReacao reacoes={m.reacoes_json ?? null} lado={lado} />
+                    {seguintes.map((t, k) => (
+                      <div
+                        key={`parte-${k}`}
+                        className={`max-w-[78%] mt-1 px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words shadow-[0_1px_1px_rgba(0,0,0,0.04)] rounded-2xl bg-[#003083]/[0.07] dark:bg-[#5b9bff]/[0.12] border border-[#003083]/[0.08] dark:border-[#5b9bff]/[0.16] ${FC.ink}`}
+                      >
+                        {renderRich(t)}
+                      </div>
+                    ))}
                     <span className={`text-[10px] mt-1 px-1 flex items-center gap-1 ${FC.mut}`}>
                       {isAgent ? <><User className="w-2.5 h-2.5" /> {(m.member_id && m.member_id !== me?.member_id && members.find((x) => x.id === m.member_id)?.nome) || "Você"}</> : isUser ? null : <><Bot className="w-2.5 h-2.5" /> IA</>}
                       {fmtTime(m.created_at) && <span>{isUser ? "" : "· "}{fmtTime(m.created_at)}</span>}
