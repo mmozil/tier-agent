@@ -19,7 +19,12 @@ from routes import attention
 
 
 def _rodar(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    # loop próprio: não mexe no loop global que outros testes (get_event_loop) usam
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 class _Db:

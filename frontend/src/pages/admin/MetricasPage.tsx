@@ -18,6 +18,7 @@ import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YA
 
 import { api } from "@/lib/api";
 import { FC, PageFrame, Row, HairCells, SegToggle, btnPrimary, EmptyHint, SKEL } from "@/components/ds/fc";
+import GastoPainel, { brl, usd, type Gasto } from "@/components/metricas/GastoPainel";
 
 interface Overview {
   period_days: number;
@@ -46,14 +47,11 @@ interface ByAgent {
   messages: number;
   cost_cents: number;
   avg_latency_ms: number;
-}
-
-interface ByModel {
-  model: string;
-  messages: number;
-  tokens_in: number;
-  tokens_out: number;
-  cost_cents: number;
+  /** 21/12/2026 — custo real (exato do OpenRouter + estimado por tokens onde não há) */
+  custo_usd?: number | null;
+  estimado_usd?: number | null;
+  /** parte do custo veio de modelo sem preço conhecido: o valor é um piso */
+  sem_preco?: boolean;
 }
 
 interface TopConv {
@@ -63,6 +61,16 @@ interface TopConv {
   external_id: string;
   cost_cents: number;
   msg_count: number;
+  custo_usd?: number | null;
+  estimado_usd?: number | null;
+  /** parte do custo veio de modelo sem preço conhecido: o valor é um piso */
+  sem_preco?: boolean;
+}
+
+/** Custo real em US$, com «≈» quando parte veio da estimativa por tokens ou de modelo sem preço. */
+function custoReal(custo?: number | null, estimado?: number | null, semPreco?: boolean): string {
+  if (custo === null || custo === undefined) return "—";
+  return `${estimado || semPreco ? "≈ " : ""}${usd(custo)}`;
 }
 
 interface AbRow {
@@ -85,8 +93,8 @@ export default function MetricasPage() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [daily, setDaily] = useState<DailyPoint[]>([]);
   const [byAgent, setByAgent] = useState<ByAgent[]>([]);
-  const [byModel, setByModel] = useState<ByModel[]>([]);
   const [topConv, setTopConv] = useState<TopConv[]>([]);
+  const [gasto, setGasto] = useState<Gasto | null>(null);
   const [abRows, setAbRows] = useState<AbRow[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -94,23 +102,24 @@ export default function MetricasPage() {
     setLoading(true);
     // allSettled: cada endpoint é independente — um 500 num bloco (ex: ab-tests)
     // não pode zerar a página inteira. Mostra o que carregar, avisa só se TUDO falhar.
-    const [ov, dy, ag, md, tc, ab] = await Promise.allSettled([
+    const [ov, dy, ag, gs, tc, ab] = await Promise.allSettled([
       api.get<Overview>(`/metrics/overview`, { params: { days } }),
       // 2x a janela: a metade anterior alimenta o comparativo "vs período anterior" dos KPIs
       api.get<DailyPoint[]>(`/metrics/daily`, { params: { days: days * 2 } }),
       api.get<ByAgent[]>(`/metrics/by-agent`, { params: { days } }),
-      api.get<ByModel[]>(`/metrics/by-model`, { params: { days } }),
+      // gasto puxado de quem cobra: OpenRouter (IA, US$) e Meta (WhatsApp oficial, R$)
+      api.get<Gasto>(`/metrics/gasto`, { params: { days } }),
       api.get<TopConv[]>(`/metrics/top-conversations`, { params: { days, limit: 10 } }),
       api.get<AbRow[]>(`/metrics/ab-tests`, { params: { days } }),
     ]);
     if (ov.status === "fulfilled") setOverview(ov.value.data);
     if (dy.status === "fulfilled") setDaily([...dy.value.data].sort((a, b) => a.day.localeCompare(b.day)));
     if (ag.status === "fulfilled") setByAgent(ag.value.data);
-    if (md.status === "fulfilled") setByModel(md.value.data);
+    setGasto(gs.status === "fulfilled" ? gs.value.data : null);
     if (tc.status === "fulfilled") setTopConv(tc.value.data);
     if (ab.status === "fulfilled") setAbRows(ab.value.data);
 
-    const results = [ov, dy, ag, md, tc, ab];
+    const results = [ov, dy, ag, gs, tc, ab];
     const failed = results.filter((r) => r.status === "rejected");
     if (failed.length) {
       console.error("métricas: endpoints com falha", failed);
@@ -125,30 +134,34 @@ export default function MetricasPage() {
   }, [days]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Split da série 2x por DATA (robusto a dias sem linha): janela atual vs anterior.
-  // Alimenta sparklines + delta "vs período anterior" dos KPIs de custo/mensagens.
-  const { cur, deltaMsgs, deltaCost, sparkMsgs, sparkCost } = useMemo(() => {
+  // Alimenta sparkline + delta "vs período anterior" do KPI de mensagens.
+  const { cur, deltaMsgs, sparkMsgs } = useMemo(() => {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - days);
     const cutoffISO = cutoff.toISOString().slice(0, 10);
     const cur = daily.filter((d) => d.day >= cutoffISO);
     const prev = daily.filter((d) => d.day < cutoffISO);
-    const sum = (rows: DailyPoint[], k: "messages" | "cost_cents") => rows.reduce((s, r) => s + (r[k] || 0), 0);
+    const sum = (rows: DailyPoint[], k: "messages") => rows.reduce((s, r) => s + (r[k] || 0), 0);
     const pct = (c: number, p: number) => (p > 0 ? ((c - p) / p) * 100 : null);
     return {
       cur,
       deltaMsgs: pct(sum(cur, "messages"), sum(prev, "messages")),
-      deltaCost: pct(sum(cur, "cost_cents"), sum(prev, "cost_cents")),
       sparkMsgs: cur.map((d) => d.messages),
-      sparkCost: cur.map((d) => d.cost_cents),
     };
   }, [daily, days]);
+
+  // Gasto da IA por dia (exato + estimado) para a mini-tendência do KPI.
+  const sparkGasto = useMemo(() => {
+    const porDia = new Map<string, number>();
+    for (const r of gasto?.ia.por_dia || []) porDia.set(r.dia, (porDia.get(r.dia) || 0) + r.custo_usd);
+    return [...porDia.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, v]) => v);
+  }, [gasto]);
 
   const chartData = useMemo(
     () =>
       cur.map((d) => ({
         day: d.day.slice(5), // MM-DD
         Mensagens: d.messages,
-        "Custo (R$)": +(d.cost_cents / 100).toFixed(2),
       })),
     [cur],
   );
@@ -161,7 +174,7 @@ export default function MetricasPage() {
             <div>
               <h2 className={`text-[20px] font-[500] fc-crisp tracking-[-0.1px] leading-7 ${FC.ink}`}>Métricas</h2>
               <p className={`text-[13px] leading-5 mt-1 ${FC.dim}`}>
-                Custo, latência, uso por agente e por modelo nos últimos {days} dias.
+                Gasto, mensagens, latência e uso por agente nos últimos {days} dias.
               </p>
             </div>
             <SegToggle value={days} options={PERIODS} onChange={(v) => setDays(v)} />
@@ -181,12 +194,14 @@ export default function MetricasPage() {
               <HairCells cols={4}>
               <KpiCell
                 icon={DollarSign}
-                label="Custo total"
-                value={`R$ ${(overview.cost_brl_total ?? 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`}
-                hint={`${(overview.tokens_in_total ?? 0).toLocaleString("pt-BR")} in / ${(overview.tokens_out_total ?? 0).toLocaleString("pt-BR")} out`}
-                spark={sparkCost}
-                delta={deltaCost}
-                deltaNote={`vs ${days} dias anteriores`}
+                label="Gasto da IA"
+                value={
+                  gasto
+                    ? `${gasto.ia.estimado_usd > 0 ? "≈ " : ""}${usd(gasto.ia.total_periodo_usd)}`
+                    : "—"
+                }
+                hint={gasto ? `+ WhatsApp oficial ${brl(gasto.whatsapp.total_periodo_brl)}` : "gasto indisponível agora"}
+                spark={sparkGasto}
               />
               <KpiCell
                 icon={MessageSquare}
@@ -212,13 +227,16 @@ export default function MetricasPage() {
               </HairCells>
             </Row>
 
+            {/* Gasto — puxado do OpenRouter (IA) e da Meta (WhatsApp oficial), no jeito do «Activity» do OpenRouter */}
+            <GastoPainel gasto={gasto} days={days} />
+
             {/* Gráfico volume diário */}
             <Row>
               <div className="p-6">
               <div className="flex items-start justify-between mb-4">
                 <div>
                   <h3 className={`text-[20px] font-[500] leading-7 fc-crisp tracking-[-0.1px] ${FC.ink}`}>Volume diário</h3>
-                  <p className={`text-[13px] ${FC.sub}`}>Mensagens enviadas vs custo (R$)</p>
+                  <p className={`text-[13px] ${FC.sub}`}>Mensagens por dia. O gasto está no painel acima.</p>
                 </div>
               </div>
               {chartData.length > 0 ? (
@@ -229,10 +247,6 @@ export default function MetricasPage() {
                         <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
                           <stop offset="0%" stopColor="#003083" stopOpacity={0.25} />
                           <stop offset="100%" stopColor="#003083" stopOpacity={0} />
-                        </linearGradient>
-                        <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#0a8f5a" stopOpacity={0.25} />
-                          <stop offset="100%" stopColor="#0a8f5a" stopOpacity={0} />
                         </linearGradient>
                       </defs>
                       <CartesianGrid strokeDasharray="3 3" stroke="#EDEDED" vertical={false} />
@@ -250,7 +264,6 @@ export default function MetricasPage() {
                         labelStyle={{ color: "#262626", opacity: 0.56, fontSize: 11 }}
                       />
                       <Area type="monotone" dataKey="Mensagens" stroke="#003083" strokeWidth={2} fill="url(#g1)" />
-                      <Area type="monotone" dataKey="Custo (R$)" stroke="#0a8f5a" strokeWidth={2} fill="url(#g2)" />
                     </AreaChart>
                   </ResponsiveContainer>
                 </div>
@@ -265,8 +278,8 @@ export default function MetricasPage() {
               </div>
             </Row>
 
-            {/* Por agente | Por modelo — 2 células flush */}
-            <Row>
+            {/* Por agente | Conversas mais caras — 2 células flush. «Por modelo» está no painel de gasto. */}
+            <Row last={abRows.length === 0}>
             <HairCells cols={2}>
               <CellSection title="Por agente" icon={Bot}>
                 <Table
@@ -274,7 +287,7 @@ export default function MetricasPage() {
                   rows={byAgent.map((a) => [
                     a.agent_nome,
                     a.messages.toLocaleString("pt-BR"),
-                    `R$ ${(a.cost_cents / 100).toFixed(2)}`,
+                    custoReal(a.custo_usd, a.estimado_usd, a.sem_preco),
                     `${Math.round(a.avg_latency_ms)}ms`,
                   ])}
                   emptyMsg={
@@ -282,25 +295,32 @@ export default function MetricasPage() {
                   }
                 />
               </CellSection>
-              <CellSection title="Por modelo" icon={Sparkles}>
+              <CellSection
+                title={topConv.length ? `Top ${topConv.length} conversas mais caras` : "Conversas mais caras"}
+                icon={TrendingUp}
+              >
                 <Table
-                  cols={["Modelo", "Msgs", "Tokens (in/out)", "Custo"]}
-                  rows={byModel.map((m) => [
-                    <span key="m" className="font-mono text-[11px]">
-                      {m.model}
+                  cols={["Conversa", "Contato", "Msgs", "Gasto da IA"]}
+                  rows={topConv.map((c) => [
+                    <Link
+                      key="c"
+                      to={`/admin/conversas?open=${c.conversation_id}`}
+                      className={`font-mono text-[11px] hover:underline ${FC.sub}`}
+                    >
+                      #{c.conversation_id}
+                    </Link>,
+                    <div key="ct">
+                      <div className={`text-[12px] ${FC.ink}`}>{c.contact_name || "—"}</div>
+                      <div className={`text-[10px] font-mono ${FC.sub}`}>{c.external_id}</div>
+                    </div>,
+                    c.msg_count.toLocaleString("pt-BR"),
+                    <span key="cs" className={`font-medium ${FC.ink}`}>
+                      {c.custo_usd !== undefined && c.custo_usd !== null
+                        ? custoReal(c.custo_usd, c.estimado_usd, c.sem_preco)
+                        : `R$ ${(c.cost_cents / 100).toFixed(2)}`}
                     </span>,
-                    m.messages.toLocaleString("pt-BR"),
-                    `${m.tokens_in.toLocaleString("pt-BR")} / ${m.tokens_out.toLocaleString("pt-BR")}`,
-                    `R$ ${(m.cost_cents / 100).toFixed(2)}`,
                   ])}
-                  emptyMsg={
-                    <EmptyHint
-                      icon={Sparkles}
-                      text="Nenhuma chamada de modelo no período."
-                      ctaLabel="Configurar providers"
-                      ctaTo="/admin/llm"
-                    />
-                  }
+                  emptyMsg={<EmptyHint icon={TrendingUp} text="Sem conversas no período." />}
                 />
               </CellSection>
             </HairCells>
@@ -308,7 +328,7 @@ export default function MetricasPage() {
 
             {/* A/B testing (condicional) */}
             {abRows.length > 0 && (
-              <Row>
+              <Row last>
               <div className="p-6">
                 <SectionTitle title="A/B testing — performance por variant" icon={Sparkles} />
                 <Table
@@ -331,33 +351,6 @@ export default function MetricasPage() {
               </div>
               </Row>
             )}
-
-            {/* Top conversas mais caras */}
-            <Row last>
-            <div className="p-6">
-              <SectionTitle
-                title={topConv.length ? `Top ${topConv.length} conversas mais caras` : "Conversas mais caras"}
-                icon={TrendingUp}
-              />
-              <Table
-                cols={["Conversa", "Contato", "Msgs", "Custo"]}
-                rows={topConv.map((c) => [
-                  <span key="c" className={`font-mono text-[11px] ${FC.sub}`}>
-                    #{c.conversation_id}
-                  </span>,
-                  <div key="ct">
-                    <div className={`text-[12px] ${FC.ink}`}>{c.contact_name || "—"}</div>
-                    <div className={`text-[10px] font-mono ${FC.sub}`}>{c.external_id}</div>
-                  </div>,
-                  c.msg_count.toLocaleString("pt-BR"),
-                  <span key="cs" className={`font-medium ${FC.ink}`}>
-                    R$ {(c.cost_cents / 100).toFixed(2)}
-                  </span>,
-                ])}
-                emptyMsg={<EmptyHint icon={TrendingUp} text="Sem conversas no período." />}
-              />
-            </div>
-            </Row>
           </>
         )}
       </PageFrame>

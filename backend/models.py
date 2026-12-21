@@ -434,6 +434,12 @@ class TaMessageLog(Base):
     # limpo e formatado. `content` guarda o texto cru do modelo (é o que vai no histórico da IA); a tela
     # de Conversas desenha um balão por item daqui, para ficar igual ao WhatsApp. Runtime DDL, nullable.
     baloes_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # 21/12/2026 (CCDA) — custo EXATO do turno da IA em US$, somado de todas as chamadas ao modelo
+    # (o OpenRouter devolve `usage.cost` em cada resposta). `gasto_json` = {chamadas, tokens_in,
+    # tokens_out, com_custo}. 🚨 NÃO é o `cost_cents`: aquele alimenta o budget_guard (lido como R$,
+    # suspende a conta em 120% da cota) — encher ele com o custo real suspenderia cliente. Runtime DDL.
+    custo_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gasto_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
 
 

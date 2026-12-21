@@ -186,6 +186,9 @@ async def _ensure_message_content_column():
                 "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS encaminhada BOOLEAN",
                 # 18/12/2026: a resposta da IA como saiu no canal (um texto por mensagem enviada)
                 "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS baloes_json JSONB",
+                # 21/12/2026: custo exato do turno (US$, do OpenRouter) — métricas de gasto
+                "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS custo_usd DOUBLE PRECISION",
+                "ALTER TABLE ta_message_log ADD COLUMN IF NOT EXISTS gasto_json JSONB",
                 "ALTER TABLE ta_notification ADD COLUMN IF NOT EXISTS target_member_id INTEGER",
                 "ALTER TABLE ta_llm_provider ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 100",
                 "ALTER TABLE ta_agent ADD COLUMN IF NOT EXISTS avatar_url TEXT",

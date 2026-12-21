@@ -59,6 +59,10 @@ class ByAgentRow(BaseModel):
     messages: int
     cost_cents: int
     avg_latency_ms: float
+    # 21/12/2026 — custo real da IA em US$ (exato do OpenRouter + estimado onde não há), ver services/gasto.py
+    custo_usd: float | None = None
+    estimado_usd: float | None = None
+    sem_preco: bool = False  # parte do custo veio de modelo sem preço conhecido: o valor é um piso
 
 
 class ByModelRow(BaseModel):
@@ -76,6 +80,9 @@ class TopConversationRow(BaseModel):
     external_id: str
     cost_cents: int
     msg_count: int
+    custo_usd: float | None = None
+    estimado_usd: float | None = None
+    sem_preco: bool = False  # parte do custo veio de modelo sem preço conhecido: o valor é um piso
 
 
 # ─── Helpers
@@ -267,7 +274,7 @@ async def by_agent(
         logger.warning("metrics/by-agent degradou pra vazio: %s", e)
         return []
 
-    return [
+    saida = [
         ByAgentRow(
             agent_id=int(r[0]),
             agent_nome=str(r[1]),
@@ -277,6 +284,20 @@ async def by_agent(
         )
         for r in rows
     ]
+    # 21/12/2026 — o custo de verdade (o cost_cents é 0 quando o provedor não tem preço cadastrado)
+    try:
+        from services import gasto as _gasto
+
+        custos = await _gasto.custo_agrupado(db, tenant_id, since, "agente")
+        for a in saida:
+            c = custos.get(a.agent_id) or {}
+            a.custo_usd, a.estimado_usd = c.get("custo_usd"), c.get("estimado_usd")
+            a.sem_preco = bool(c.get("sem_preco"))
+        saida.sort(key=lambda a: -(a.custo_usd or 0))
+    except Exception:  # noqa: BLE001
+        await db.rollback()
+        logger.warning("metrics/by-agent: custo real indisponível", exc_info=True)
+    return saida
 
 
 @router.get("/by-model", response_model=list[ByModelRow], dependencies=[Depends(require_gestor)])
@@ -412,6 +433,44 @@ async def top_conversations(
     visao.exigir_gestor(user, "ver as conversas em destaque")
     since = _period_start(days)
 
+    # 21/12/2026 — «mais caras» pelo custo REAL (exato do OpenRouter + estimado onde não há). Pelo
+    # cost_cents (0 quando o provedor não tem preço) a ordem saía qualquer uma.
+    try:
+        from services import gasto as _gasto
+
+        custos = await _gasto.custo_agrupado(db, tenant_id, since, "conversa")
+    except Exception:  # noqa: BLE001
+        await db.rollback()
+        logger.warning("metrics/top-conversations: custo real indisponível", exc_info=True)
+        custos = {}
+    if custos:
+        top = sorted(custos.items(), key=lambda kv: -kv[1]["custo_usd"])[:limit]
+        convs = {
+            c.id: c
+            for c in (
+                await db.execute(
+                    select(TaConversation)
+                    .join(TaAgent, TaAgent.id == TaConversation.agent_id)
+                    .where(TaConversation.id.in_([k for k, _ in top]), TaAgent.tenant_id == tenant_id)
+                )
+            ).scalars().all()
+        }
+        return [
+            TopConversationRow(
+                conversation_id=i,
+                agent_id=int(convs[i].agent_id),
+                contact_name=convs[i].contact_name,
+                external_id=str(convs[i].external_id or "?"),
+                cost_cents=0,
+                msg_count=int(convs[i].msg_count or 0),
+                custo_usd=c["custo_usd"],
+                estimado_usd=c["estimado_usd"],
+                sem_preco=bool(c.get("sem_preco")),
+            )
+            for i, c in top
+            if i in convs
+        ]
+
     try:
         rows = (
             await db.execute(
@@ -453,3 +512,86 @@ async def top_conversations(
         )
         for r in rows
     ]
+
+
+# ─── Gasto real, puxado das APIs que a conta usa (21/12/2026, CCDA) ─────────
+# A tela mostrava custo R$ 0 (provedor sem preço → cost_calculator devolve 0) enquanto o OpenRouter
+# informava US$ 22,17 em dezembro. Ver services/gasto.py para de onde vem cada número.
+@router.get("/gasto", dependencies=[Depends(require_gestor)])
+async def gasto(
+    days: int = Query(30, ge=1, le=90),
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """IA (OpenRouter, US$) e WhatsApp oficial (Meta, R$) no período, por dia — separados, sem conversão."""
+    from services import gasto as _gasto
+
+    tenant_id = await _ensure_tenant(user)
+    return await _gasto.gasto_da_conta(db, tenant_id, days)
+
+
+@router.get("/chamadas", dependencies=[Depends(require_gestor)])
+async def chamadas(
+    limit: int = Query(50, ge=1, le=200),
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """As últimas respostas da IA, uma por linha — modelo, tokens, custo e tempo (como os logs do OpenRouter).
+
+    Custo exato quando o OpenRouter informou (`custo_usd`); senão estimado por tokens × preço do modelo."""
+    from services import gasto as _gasto
+
+    tenant_id = await _ensure_tenant(user)
+    try:
+        rows = (
+            await db.execute(
+                select(
+                    TaMessageLog.id,
+                    TaMessageLog.created_at,
+                    TaMessageLog.model_used,
+                    TaMessageLog.tokens_in,
+                    TaMessageLog.tokens_out,
+                    TaMessageLog.custo_usd,
+                    TaMessageLog.gasto_json,
+                    TaMessageLog.latency_ms,
+                    TaConversation.id,
+                    TaConversation.contact_name,
+                )
+                .join(TaConversation, TaConversation.id == TaMessageLog.conversation_id)
+                .join(TaAgent, TaAgent.id == TaConversation.agent_id)
+                .where(
+                    TaAgent.tenant_id == tenant_id,
+                    TaMessageLog.role == "assistant",
+                    TaMessageLog.tokens_in > 0,
+                )
+                .order_by(desc(TaMessageLog.id))
+                .limit(limit)
+            )
+        ).all()
+    except SQLAlchemyError as e:
+        await db.rollback()
+        logger.warning("metrics/chamadas degradou pra vazio: %s", e)
+        return []
+    precos = await _gasto.precos_openrouter()
+    saida = []
+    for r in rows:
+        g = r[6] or {}
+        tin, tout = int(g.get("tokens_in") or r[3] or 0), int(g.get("tokens_out") or r[4] or 0)
+        custo, exato = r[5], r[5] is not None
+        if not exato:
+            p = _gasto.preco_do_modelo(precos, r[2])
+            custo = round(int(r[3] or 0) * p[0] + int(r[4] or 0) * p[1], 6) if p else None
+        saida.append({
+            "id": r[0],
+            "quando": (r[1].isoformat() + "+00:00") if r[1] else None,
+            "modelo": r[2],
+            "tokens_in": tin,
+            "tokens_out": tout,
+            "chamadas": int(g.get("chamadas") or 1),
+            "custo_usd": custo,
+            "exato": exato,
+            "latency_ms": int(r[7] or 0),
+            "conversation_id": r[8],
+            "contato": r[9],
+        })
+    return saida

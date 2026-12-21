@@ -1103,6 +1103,8 @@ async def log_message(
     memory_block: str | None = None,
     rag_block: str | None = None,
     member_id: int | None = None,
+    custo_usd: float | None = None,
+    gasto_json: dict | None = None,
 ) -> int | None:
     from services import wa_chave
 
@@ -1123,6 +1125,8 @@ async def log_message(
         memory_block=(memory_block or None),
         rag_block=(rag_block or None),
         member_id=member_id,
+        custo_usd=custo_usd,
+        gasto_json=gasto_json or None,
         wa_message_id=(chave or {}).get("id"),
         wa_remote_jid=(chave or {}).get("remote_jid"),
         wa_from_me=bool(chave.get("from_me")) if chave else None,
@@ -2396,6 +2400,13 @@ async def handle_inbound_message(
         if _extra is not None:  # a reescrita também custa: soma no custo do turno
             reply.tokens_in = (reply.tokens_in or 0) + (_extra.tokens_in or 0)
             reply.tokens_out = (reply.tokens_out or 0) + (_extra.tokens_out or 0)
+            # custo real (21/12/2026): exato só se as DUAS execuções trouxeram custo; senão o turno
+            # inteiro fica estimado por tokens (None), nunca exato pela metade
+            from services.tier_engine import somar_gastos
+
+            _c1, _c2 = getattr(reply, "custo_usd", None), getattr(_extra, "custo_usd", None)
+            reply.custo_usd = (_c1 + _c2) if (_c1 is not None and _c2 is not None) else None
+            reply.gasto = somar_gastos(getattr(reply, "gasto", None), getattr(_extra, "gasto", None))
 
     # 02/12/2026 (CCDA): correções por regra do agente, antes de registrar e de enviar — ex.: o link do Ensino Médio
     # não tem valor, e o modelo disse que tinha. Sem o parâmetro `correcoes_resposta`, nada muda. O que mexeu entra
@@ -2437,6 +2448,8 @@ async def handle_inbound_message(
         latency_ms=reply.latency_ms,
         model_used=reply.model_used,
         content=_texto_resposta,
+        custo_usd=getattr(reply, "custo_usd", None),
+        gasto_json=getattr(reply, "gasto", None),
         tool_calls_json=_tool_calls_log,
         brakes_fired=(reply.brakes_fired or None),
         system_prompt_sent=(system_prompt if _LOG_PROMPTS else None),

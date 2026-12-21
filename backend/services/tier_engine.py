@@ -25,6 +25,7 @@ Hoje os callers não passam tools (persona-driven), então o default é sem ferr
 
 import contextlib
 import logging
+import math
 import re
 import time
 from contextvars import ContextVar
@@ -231,6 +232,52 @@ class EngineReply:
     raw_response: dict | None = None
     tool_calls_made: list = field(default_factory=list)
     brakes_fired: list = field(default_factory=list)  # nomes dos freios que dispararam no turno (observabilidade/eval)
+    # 21/12/2026 — custo EXATO do turno (US$), somado de TODAS as chamadas ao modelo (tool-use e freios
+    # fazem várias). None = o provedor não informou custo (só o OpenRouter manda `usage.cost`).
+    custo_usd: float | None = None
+    gasto: dict | None = None  # {chamadas, tokens_in, tokens_out, com_custo}
+
+
+# O que o turno gastou, chamada a chamada. Aberto pelo `send_message`; somado em `_complete_with_fallback`.
+_GASTO_TURNO: ContextVar[dict | None] = ContextVar("_gasto_turno", default=None)
+
+
+def _somar_gasto(data: dict | None) -> None:
+    """Soma uma chamada ao gasto do turno. Nunca levanta (métrica não derruba resposta)."""
+    acc = _GASTO_TURNO.get()
+    if acc is None or not isinstance(data, dict):
+        return
+    try:
+        u = data.get("usage") or {}
+        acc["chamadas"] += 1
+        acc["tokens_in"] += int(u.get("prompt_tokens") or 0)
+        acc["tokens_out"] += int(u.get("completion_tokens") or 0)
+        custo = u.get("cost")
+        if isinstance(custo, (int, float)) and not isinstance(custo, bool) and math.isfinite(custo):
+            acc["custo_usd"] += float(custo)
+            acc["com_custo"] += 1
+    except Exception:  # noqa: BLE001
+        logger.debug("gasto do turno: usage fora do formato", exc_info=True)
+
+
+def _fechar_gasto(acc: dict) -> tuple[float | None, dict | None]:
+    if not acc or not acc.get("chamadas"):
+        return None, None
+    gasto = {k: acc[k] for k in ("chamadas", "tokens_in", "tokens_out", "com_custo")}
+    # Só é EXATO se todas as chamadas do turno trouxeram custo. Faltou uma (fallback para um provedor
+    # que não informa custo) → None, e o turno inteiro entra estimado por tokens. Custo parcial
+    # gravado como exato sairia baixo e ninguém saberia.
+    exato = acc["com_custo"] == acc["chamadas"]
+    return (round(acc["custo_usd"], 8) if exato else None), gasto
+
+
+def somar_gastos(a: dict | None, b: dict | None) -> dict | None:
+    """Junta o `gasto` de duas execuções do motor (ex.: resposta + reescrita do fecho de ajuda)."""
+    if not a:
+        return dict(b) if b else None
+    if not b:
+        return dict(a)
+    return {k: int(a.get(k) or 0) + int(b.get(k) or 0) for k in ("chamadas", "tokens_in", "tokens_out", "com_custo")}
 
 
 # ── Silêncio de propósito (15/11/2026, M7) ─────────────────────────────────────
@@ -697,6 +744,7 @@ async def _complete_with_fallback(p: TaLlmProvider, messages: list[dict], tools:
                 prov, model, time.perf_counter() - _t0, len(messages), _chars, len(tools or []),
             )
             _saude_llm(p, None)
+            _somar_gasto(data)
             return data
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -767,6 +815,10 @@ async def send_message(
     textos_cliente = [
         str(h.get("content")) for h in history or [] if h.get("role") == "user" and h.get("content")
     ] + [user_content or ""]
+
+    # 21/12/2026 — abre a conta do turno (cada chamada ao modelo soma aqui).
+    _gasto_turno = {"chamadas": 0, "tokens_in": 0, "tokens_out": 0, "custo_usd": 0.0, "com_custo": 0}
+    _GASTO_TURNO.set(_gasto_turno)
 
     # 1. Cache exact-match (pula se há imagem, histórico ou cache off).
     # Conversa com histórico NÃO é cacheável: o mesmo "nao"/"ok" significa coisas
@@ -1480,6 +1532,7 @@ async def send_message(
             model=data.get("model"),
         )
 
+    _custo, _gasto = _fechar_gasto(_gasto_turno)
     return EngineReply(
         text=text,
         tokens_in=usage.get("prompt_tokens", 0),
@@ -1489,6 +1542,8 @@ async def send_message(
         raw_response=data,
         tool_calls_made=tool_calls_made,
         brakes_fired=brakes_fired,
+        custo_usd=_custo,
+        gasto=_gasto,
     )
 
 
