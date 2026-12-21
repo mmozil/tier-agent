@@ -3501,9 +3501,9 @@ export default function ConversasPage() {
                       ) : (() => {
                         const media = m.attachments_json || [];
                         const placeholder = !!m.content && /^\[(image|audio|video|document|sticker|file)\]$/i.test(m.content.trim());
-                        // 21/12/2026 — o áudio do contato agora fica guardado: com o player na tela, o texto do
+                        // 21/12/2026 — o áudio do CONTATO agora fica guardado: com o player na tela, o texto do
                         // balão é a TRANSCRIÇÃO da máquina (ou a falta dela), não algo que a pessoa escreveu.
-                        const temAudio = media.some((a) => a.kind === "audio" && !!a.url && !a.erro);
+                        const temAudio = isUser && media.some((a) => a.kind === "audio" && !!a.url && !a.erro);
                         const audioSemTexto = temAudio && m.content?.trim() === "[áudio não compreendido]";
                         const showText = m.content && !(placeholder && media.length > 0) && !audioSemTexto;
                         const marcaCls = isAgent ? "text-white/75 dark:text-[#0c0e12]/65" : FC.sub;

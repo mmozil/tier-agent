@@ -15,7 +15,7 @@ import os
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,15 +34,31 @@ AUDIO_NAO_COMPREENDIDO = "[áudio não compreendido]"
 # consegui entender» 8 vezes seguidas. A partir do 2º áudio assim nesta janela, a IA para e chama a equipe.
 AUDIO_FALHOU_JANELA_MIN = 120
 AUDIO_FALHOU_REPLY = (
-    "Não estou conseguindo ouvir seu áudio por aqui. Já pedi para alguém da equipe ouvir "
-    "e te responder nesta conversa."
+    "Não estou conseguindo entender seu áudio por aqui. Já chamei alguém da equipe para te "
+    "responder nesta conversa."
 )
 
 
 async def audios_nao_compreendidos_recentes(db: AsyncSession, conversation_id: int) -> int:
     """Quantos áudios do contato não transcreveram nesta conversa na janela (inclui o que acabou de
-    chegar — o `log_message` do contato já rodou quando isto é chamado)."""
+    chegar — o `log_message` do contato já rodou quando isto é chamado).
+
+    A conta recomeça quando a equipe escreve (`role=agent`) ou quando a IA já passou a conversa por
+    causa de áudio: devolvida para a IA, o 1º áudio novo que falhar volta a ser pedido de novo."""
     desde = datetime.utcnow() - timedelta(minutes=AUDIO_FALHOU_JANELA_MIN)
+    corte = (
+        await db.execute(
+            select(func.max(TaMessageLog.created_at)).where(
+                TaMessageLog.conversation_id == conversation_id,
+                or_(
+                    TaMessageLog.role == "agent",
+                    and_(TaMessageLog.role == "assistant", TaMessageLog.content == AUDIO_FALHOU_REPLY),
+                ),
+            )
+        )
+    ).scalar()
+    if corte and corte > desde:
+        desde = corte
     res = await db.execute(
         select(TaMessageLog.id).where(
             TaMessageLog.conversation_id == conversation_id,
@@ -2075,6 +2091,21 @@ async def handle_inbound_message(
         if (text_content or "").strip() == AUDIO_NAO_COMPREENDIDO and (
             await audios_nao_compreendidos_recentes(db, conv.id) >= 2
         ):
+            # Áudios em sequência chegam em turnos paralelos: o status lido no começo do turno está
+            # velho. Quem vira a conversa para «handed_off» primeiro avisa; o outro só se cala — sem
+            # isso a família recebe a frase duas vezes (revisão de 21/12/2026).
+            _virou = (
+                await db.execute(
+                    sa_text(
+                        "UPDATE ta_conversation SET status = 'handed_off' "
+                        "WHERE id = :id AND status <> 'handed_off' RETURNING id"
+                    ),
+                    {"id": conv.id},
+                )
+            ).first()
+            await db.commit()
+            if _virou is None:
+                return {"status": "handed_off", "agent_id": agent.id, "conversation_id": conv.id}
             summary = await escalation.build_context_summary(
                 db, conversation_id=conv.id, reason=escalation.REASON_AUDIO,
                 contact_name=sender_name, phone=_phone_for_summary,

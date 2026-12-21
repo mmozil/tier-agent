@@ -168,3 +168,20 @@ def test_conta_so_os_audios_do_contato_na_janela(sessao):
     sessao.commit()
     assert _rodar(agent_runtime.audios_nao_compreendidos_recentes(_Db(sessao), 7)) == 2
     assert _rodar(agent_runtime.audios_nao_compreendidos_recentes(_Db(sessao), 8)) == 1
+
+
+def test_conta_recomeca_quando_a_equipe_escreve(sessao):
+    _msg(sessao, 9, "user", AUDIO_NAO_COMPREENDIDO, 40)
+    _msg(sessao, 9, "agent", "Oi, aqui é a Clebia", 20)    # a equipe respondeu
+    _msg(sessao, 9, "user", AUDIO_NAO_COMPREENDIDO, 1)
+    sessao.commit()
+    assert _rodar(agent_runtime.audios_nao_compreendidos_recentes(_Db(sessao), 9)) == 1
+
+
+def test_conta_recomeca_depois_que_a_ia_ja_passou_por_audio(sessao):
+    _msg(sessao, 10, "user", AUDIO_NAO_COMPREENDIDO, 50)
+    _msg(sessao, 10, "user", AUDIO_NAO_COMPREENDIDO, 45)
+    _msg(sessao, 10, "assistant", agent_runtime.AUDIO_FALHOU_REPLY, 44)  # passou; depois devolveram
+    _msg(sessao, 10, "user", AUDIO_NAO_COMPREENDIDO, 1)
+    sessao.commit()
+    assert _rodar(agent_runtime.audios_nao_compreendidos_recentes(_Db(sessao), 10)) == 1
