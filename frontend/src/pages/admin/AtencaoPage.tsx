@@ -24,7 +24,12 @@ interface NotifItem {
   created_at: string | null;
 }
 interface AttentionData {
-  counts: { aguardando: number; nao_atribuidas: number; alertas: number; total: number };
+  /** 21/12/2026 — `aguardando`/`nao_atribuidas` = só as que ESPERAM RESPOSTA (o contato falou por último);
+   *  `*_total` = o universo (todas em atendimento humano / todas sem dono); `*_7d` = das que esperam, as recentes. */
+  counts: {
+    aguardando: number; nao_atribuidas: number; alertas: number; total: number;
+    aguardando_total?: number; nao_atribuidas_total?: number; aguardando_7d?: number; nao_atribuidas_7d?: number;
+  };
   aguardando: ConvItem[];
   nao_atribuidas: ConvItem[];
   alertas: NotifItem[];
@@ -154,7 +159,13 @@ export default function AtencaoPage() {
               value={c.aguardando}
               dot="#003083"
               tone={c.aguardando > 0 ? "warn" : ready ? "good" : undefined}
-              hint={c.aguardando > 0 ? "Handoff pendente — assuma a conversa" : "Fila de handoff limpa"}
+              hint={
+                c.aguardando > 0
+                  ? `Esperam resposta · ${c.aguardando_7d ?? 0} dos últimos 7 dias`
+                  : c.aguardando_total
+                    ? `Nenhuma esperando · ${c.aguardando_total} com humano já respondidas`
+                    : "Fila de handoff limpa"
+              }
             />
             <Kpi
               loading={!ready}
@@ -162,7 +173,13 @@ export default function AtencaoPage() {
               value={c.nao_atribuidas}
               dot="#dc6803"
               tone={c.nao_atribuidas > 0 ? "warn" : ready ? "good" : undefined}
-              hint={c.nao_atribuidas > 0 ? "Sem responsável definido" : "Todas têm responsável"}
+              hint={
+                c.nao_atribuidas > 0
+                  ? `Sem dono e sem resposta · ${c.nao_atribuidas_7d ?? 0} dos últimos 7 dias`
+                  : c.nao_atribuidas_total
+                    ? `Nenhuma esperando · ${c.nao_atribuidas_total} sem dono já respondidas`
+                    : "Todas têm responsável"
+              }
             />
             <Kpi
               loading={!ready}
@@ -189,7 +206,7 @@ export default function AtencaoPage() {
           <div className={`divide-y ${FC.hair}`}>
             {loading && !data && <ListSkeleton />}
             {!loading && (data?.aguardando.length ?? 0) === 0 && (
-              <EmptyHint icon={Hand} text="Ninguém aguardando — a fila está limpa." />
+              <EmptyHint icon={Hand} text="Ninguém esperando resposta — a fila está limpa." />
             )}
             {data?.aguardando.map((it) => (
               <ConvRow key={it.conversation_id} it={it} onOpen={() => open(it.conversation_id)} />
@@ -203,7 +220,7 @@ export default function AtencaoPage() {
           <div className={`divide-y ${FC.hair}`}>
             {loading && !data && <ListSkeleton />}
             {!loading && (data?.nao_atribuidas.length ?? 0) === 0 && (
-              <EmptyHint icon={UserX} text="Todas as conversas já têm um responsável." />
+              <EmptyHint icon={UserX} text="Nenhuma conversa sem dono esperando resposta." />
             )}
             {data?.nao_atribuidas.map((it) => (
               <ConvRow key={it.conversation_id} it={it} onOpen={() => open(it.conversation_id)} />
