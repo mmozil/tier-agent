@@ -804,21 +804,37 @@ async def _baixar_midia_cloud(db, phone_number_id: str | None, midia: dict):
         if token and midia.get("id"):
             conteudo = await _reg.get("whatsapp_cloud").download_media(token, midia["id"])
         if conteudo:
-            from services.storage_service import storage
-
-            ext = (mime or "").split("/")[-1].split(";")[0].strip() or "bin"
-            up = await asyncio.to_thread(
-                storage.upload,
-                conteudo,
-                folder="inbound/whatsapp-cloud",
-                filename=nome or f"{kind}.{ext}",
-                content_type=mime or "application/octet-stream",
-            )
-            if str(up.get("url") or "").startswith("http"):
-                return ConnectorAttachment(kind=kind, url=up["url"], mime=mime, size_bytes=len(conteudo), name=nome)
-            logger.warning("mídia cloud sem armazenamento público (%s): entra marcada", up.get("storage"))
+            return await _guardar_midia_cloud(conteudo, kind=kind, mime=mime, nome=nome)
     except Exception:
         logger.exception("mídia whatsapp-cloud não baixou kind=%s", kind)
+    return ConnectorAttachment(kind=kind, mime=mime, name=nome, erro="nao_baixada")
+
+
+async def _guardar_midia_cloud(conteudo: bytes, *, kind: str, mime: str | None, nome: str | None = None):
+    """Bytes já baixados da Meta → armazenamento, como ConnectorAttachment. Nunca levanta:
+    sem armazenamento público, devolve o anexo marcado («não foi possível baixar»).
+
+    21/12/2026 (CCDA, Augusto: «os áudios estão chegando errado»): o áudio do oficial era
+    baixado só para transcrever e jogado fora — transcrição falhou, ninguém conseguia ouvir.
+    Agora o áudio passa por aqui também, com os MESMOS bytes da transcrição (um download só)."""
+    from services.connectors.base import ConnectorAttachment
+
+    try:
+        from services.storage_service import storage
+
+        ext = (mime or "").split("/")[-1].split(";")[0].strip() or "bin"
+        up = await asyncio.to_thread(
+            storage.upload,
+            conteudo,
+            folder="inbound/whatsapp-cloud",
+            filename=nome or f"{kind}.{ext}",
+            content_type=mime or "application/octet-stream",
+        )
+        if str(up.get("url") or "").startswith("http"):
+            return ConnectorAttachment(kind=kind, url=up["url"], mime=mime, size_bytes=len(conteudo), name=nome)
+        logger.warning("mídia cloud sem armazenamento público (%s): entra marcada", up.get("storage"))
+    except Exception:
+        logger.exception("mídia whatsapp-cloud não guardou kind=%s", kind)
     return ConnectorAttachment(kind=kind, mime=mime, name=nome, erro="nao_baixada")
 
 
@@ -893,6 +909,7 @@ async def _process_cloud_message_humanized(
     text_content: str,
     attachments: list,
     audio_media_id: str | None = None,
+    audio_mime: str | None = None,
     midia: dict | None = None,
     descadastro: bool = False,
     descadastro_de_botao: bool = False,
@@ -923,12 +940,14 @@ async def _process_cloud_message_humanized(
     from core.db import db_context
     from core.encryption import decrypt
     from services import agent_runtime
-    from services.connectors.base import ConnectorConfig
+    from services.connectors.base import ConnectorAttachment, ConnectorConfig
     from services.connectors.registry import registry as _reg
 
     # quando o «digitando…» foi pedido — a partir daqui conta o «digitando» mínimo do agente
     # (services/digitando.py). Fica None se não chegou a pedir: aí não há espera extra.
     digitando_desde: float | None = None
+    # o áudio guardado (21/12/2026) — None = não chegou a baixar
+    anexo_audio = None
     try:
         # 1. atraso de leitura — não responder no mesmo instante
         await asyncio.sleep(random.uniform(_CLOUD_READ_DELAY_MIN, _CLOUD_READ_DELAY_MAX))
@@ -951,6 +970,9 @@ async def _process_cloud_message_humanized(
                         if token:
                             audio_bytes = await cloud.download_media(token, audio_media_id)
                             if audio_bytes:
+                                # guarda ANTES de transcrever: se a transcrição quebrar, o áudio
+                                # continua na conversa para a equipe ouvir
+                                anexo_audio = await _guardar_midia_cloud(audio_bytes, kind="audio", mime=audio_mime)
                                 from services.voice import whisper_local
 
                                 _tr = await whisper_local.transcribe_bytes(audio_bytes, language="pt")
@@ -965,6 +987,14 @@ async def _process_cloud_message_humanized(
                                     text_content = "[áudio não compreendido]"
             except Exception:
                 logger.exception("typing/ASR whatsapp-cloud falhou (segue)")
+
+            # 21/12/2026 — o áudio entra na conversa como anexo (o painel já toca `kind=audio`).
+            # Não baixou → entra marcado, igual às fotos, em vez de sumir.
+            if audio_media_id:
+                attachments = list(attachments or [])
+                attachments.append(
+                    anexo_audio or ConnectorAttachment(kind="audio", mime=audio_mime, erro="nao_baixada")
+                )
 
             # 13/11/2026 — foto, vídeo, documento e figurinha: baixa da Meta com o token e guarda,
             # para o painel abrir e a IA ver. Não baixou → entra marcada («não foi possível baixar»),
@@ -1075,6 +1105,7 @@ async def whatsapp_cloud_webhook(
                 text_content = ""
                 attachments: list[ConnectorAttachment] = []
                 audio_media_id = None
+                audio_mime = None
                 midia: dict | None = None
 
                 # 13/11/2026 (CCDA, o Marcos) — REAÇÃO (emoji embaixo de um balão) não é fala:
@@ -1113,6 +1144,7 @@ async def whatsapp_cloud_webhook(
                     # armazenamento — antes ficavam só «[image]», e ninguém conseguia abrir.
                     if mtype == "audio":
                         audio_media_id = media.get("id")
+                        audio_mime = media.get("mime_type")
                     else:
                         midia = {
                             "kind": kind,
@@ -1149,6 +1181,7 @@ async def whatsapp_cloud_webhook(
                         text_content=text_content,
                         attachments=attachments,
                         audio_media_id=audio_media_id,
+                        audio_mime=audio_mime,
                         midia=midia,
                         descadastro=descadastro,
                         descadastro_de_botao=de_botao,

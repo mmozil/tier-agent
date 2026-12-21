@@ -158,6 +158,8 @@ interface Connector {
     tem_token?: boolean;
   };
   last_event_at: string | null;
+  /** 21/12/2026 — quando o número foi conectado ao Agent (UTC com fuso). */
+  ativo_desde?: string | null;
 }
 
 // CodeField — valor técnico no estilo Firecrawl: rótulo + caixa de código (mono,
@@ -1169,6 +1171,11 @@ export default function CanaisPage() {
                         {c.member_id && (
                           <span className="truncate" title="Dona do número — as conversas dele nascem atribuídas a ela (vincule em Equipe)">· de {memberName(c.member_id)}</span>
                         )}
+                        {c.ativo_desde && (
+                          <span className="shrink-0 tabular-nums" title={`Conectado ao Agent em ${new Date(c.ativo_desde).toLocaleString("pt-BR")}`}>
+                            · desde {new Date(c.ativo_desde).toLocaleDateString("pt-BR")}
+                          </span>
+                        )}
                       </div>
                       {/* De quem é o chip (31/10/2026): o número do Paulo era o WhatsApp da Rebecca e
                           a regra entregava as conversas dela a ele. */}
@@ -1577,6 +1584,7 @@ export default function CanaisPage() {
                         <div className={`text-[11px] ${FC.sub}`}>Status</div>
                         <div className="inline-flex items-center gap-1.5" title={m.tip}><span className={`w-2 h-2 rounded-full ${m.color}`} /><span className={FC.ink}>{m.label}</span></div>
                       </div>
+                      <div><div className={`text-[11px] ${FC.sub}`}>Ativo desde</div><div className={`tabular-nums ${FC.ink}`} title="Quando o número foi conectado ao Agent">{detail.ativo_desde ? new Date(detail.ativo_desde).toLocaleString("pt-BR") : "—"}</div></div>
                       <div><div className={`text-[11px] ${FC.sub}`}>Último evento</div><div className={`tabular-nums ${FC.ink}`}>{detail.last_event_at ? new Date(detail.last_event_at).toLocaleString("pt-BR") : "—"}</div></div>
                     </div>
                   </div>

@@ -132,6 +132,10 @@ def _serialize(c: TaConnector) -> dict:
         "enabled": c.enabled,
         "config_summary": _summary(c.kind, cfg),
         "last_event_at": c.last_event_at.isoformat() if c.last_event_at else None,
+        # 21/12/2026 (CCDA) — desde quando o número está no Agent. Gravado em UTC sem fuso: sai com
+        # «+00:00» para o navegador converter para a hora local (sem isso lê como hora local e erra 3 h).
+        "ativo_desde": (c.created_at.isoformat() + ("+00:00" if c.created_at.tzinfo is None else ""))
+        if getattr(c, "created_at", None) else None,
         "modo": getattr(c, "modo", None) or "agente",
         "member_id": getattr(c, "member_id", None),  # Etapa 2: de quem é o número
         "assinar_nome": bool(getattr(c, "assinar_nome", False)),  # «*Nome:*» na resposta do painel

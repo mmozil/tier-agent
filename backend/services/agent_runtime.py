@@ -28,6 +28,31 @@ from services.previa_link import anexos_para_log
 
 logger = logging.getLogger(__name__)
 
+# O que fica no lugar do texto quando a transcrição do áudio do contato não sai (oficial e Baileys).
+AUDIO_NAO_COMPREENDIDO = "[áudio não compreendido]"
+# 21/12/2026 (CCDA, Augusto): a família mandou 9 áudios que não transcreveram e a IA respondeu «não
+# consegui entender» 8 vezes seguidas. A partir do 2º áudio assim nesta janela, a IA para e chama a equipe.
+AUDIO_FALHOU_JANELA_MIN = 120
+AUDIO_FALHOU_REPLY = (
+    "Não estou conseguindo ouvir seu áudio por aqui. Já pedi para alguém da equipe ouvir "
+    "e te responder nesta conversa."
+)
+
+
+async def audios_nao_compreendidos_recentes(db: AsyncSession, conversation_id: int) -> int:
+    """Quantos áudios do contato não transcreveram nesta conversa na janela (inclui o que acabou de
+    chegar — o `log_message` do contato já rodou quando isto é chamado)."""
+    desde = datetime.utcnow() - timedelta(minutes=AUDIO_FALHOU_JANELA_MIN)
+    res = await db.execute(
+        select(TaMessageLog.id).where(
+            TaMessageLog.conversation_id == conversation_id,
+            TaMessageLog.role == "user",
+            TaMessageLog.content == AUDIO_NAO_COMPREENDIDO,
+            TaMessageLog.created_at >= desde,
+        )
+    )
+    return len(res.scalars().all())
+
 
 class _Cronometro:
     """Carimbos de tempo por etapa do turno — sem isso, latência é adivinhação.
@@ -1666,7 +1691,11 @@ async def handle_inbound_message(
              if getattr(a, "kind", None) == "audio" and getattr(a, "url", None)),
             None,
         )
-        _needs_stt = (not text_content) or text_content.strip().startswith("[")
+        # 21/12/2026 — «[áudio não compreendido]» já é o resultado da transcrição do OFICIAL (feita no
+        # webhook com os mesmos bytes): transcrever de novo pela URL daria o mesmo vazio, à toa.
+        _needs_stt = (not text_content) or (
+            text_content.strip().startswith("[") and text_content.strip() != AUDIO_NAO_COMPREENDIDO
+        )
         if _audio and _needs_stt:
             from services.voice import whisper_local
 
@@ -1679,7 +1708,7 @@ async def handle_inbound_message(
                 )
             else:
                 logger.warning("ASR falhou agent=%s: %s", agent.id, _tr.error)
-                text_content = "[áudio não compreendido]"
+                text_content = AUDIO_NAO_COMPREENDIDO
     except Exception:
         logger.exception("ASR exception agent=%s — segue sem transcrição", agent.id)
     _cron.marca("stt")
@@ -2038,6 +2067,56 @@ async def handle_inbound_message(
                 summary=summary,
                 pause=False,
             )
+
+        # ─── 2º áudio que não transcreveu (21/12/2026, CCDA) ───
+        # O 1º a IA pede de novo (regra da persona). Do 2º em diante, na janela, pedir de novo vira
+        # disco riscado: PAUSA a IA, avisa a equipe e diz à família que alguém vai ouvir. O áudio já
+        # está guardado na conversa (webhook do oficial / anexo do Baileys) — a equipe ouve no painel.
+        if (text_content or "").strip() == AUDIO_NAO_COMPREENDIDO and (
+            await audios_nao_compreendidos_recentes(db, conv.id) >= 2
+        ):
+            summary = await escalation.build_context_summary(
+                db, conversation_id=conv.id, reason=escalation.REASON_AUDIO,
+                contact_name=sender_name, phone=_phone_for_summary,
+            )
+            await handoff.create_handoff(
+                db,
+                tenant_id=agent.tenant_id,
+                agent_id=agent.id,
+                conversation_id=conv.id,
+                external_chat_id=external_chat_id,
+                sender_name=sender_name,
+                user_text=text_content,
+                reason=escalation.REASON_AUDIO,
+                summary=summary,
+                pause=True,
+            )
+            from services import business_hours
+
+            try:
+                aberto = await business_hours.is_open(db, agent.tenant_id)
+            except Exception:
+                aberto = True
+            audio_reply = AUDIO_FALHOU_REPLY if aberto else await business_hours.offhours_message(db, agent.tenant_id)
+            try:
+                connector_impl = registry.get(connector_kind)
+                cfg = ConnectorConfig(data=json.loads(decrypt(connector.config_json_enc)))
+                await connector_impl.send(
+                    cfg,
+                    OutboundMessage(external_chat_id=external_chat_id, content=audio_reply),
+                )
+            except Exception:
+                logger.exception("envio do aviso de áudio falhou agent=%s", agent.id)
+            await log_message(
+                db, conversation_id=conv.id, tenant_id=agent.tenant_id, role="assistant",
+                content=audio_reply,
+            )
+            await _espelhar_no_crm(
+                db, agent=agent, conv=conv, connector=connector, connector_kind=connector_kind,
+                external_chat_id=external_chat_id, sender_name=sender_name, text_content=text_content,
+                origem_canal=origem_canal, agente_respondeu=True,
+            )
+            return {"status": "handoff_audio", "agent_id": agent.id, "conversation_id": conv.id}
     except Exception:
         logger.exception("handoff/escalation check falhou agent=%s — segue fluxo normal", agent.id)
     _cron.marca("handoff")

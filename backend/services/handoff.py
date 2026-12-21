@@ -50,6 +50,7 @@ _TITLE_BY_REASON = {
     "frustration": "Cliente insatisfeito — atenção",
     "repeated_loop": "Conversa travada — possível loop",
     "manual": "Conversa assumida pela equipe",
+    "audio_nao_compreendido": "Áudio do cliente para ouvir",
 }
 
 

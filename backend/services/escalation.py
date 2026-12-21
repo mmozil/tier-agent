@@ -33,12 +33,15 @@ REASON_EXPLICIT = "explicit_request"
 REASON_FRUSTRATION = "frustration"
 REASON_LOOP = "repeated_loop"
 REASON_MANUAL = "manual"
+# 21/12/2026 — 2º áudio do contato que não transcreveu: a equipe precisa OUVIR (o áudio fica na conversa)
+REASON_AUDIO = "audio_nao_compreendido"
 
 REASON_LABELS = {
     REASON_EXPLICIT: "Cliente pediu atendente humano",
     REASON_FRUSTRATION: "Cliente demonstrou insatisfação",
     REASON_LOOP: "Conversa sem resolução (possível loop)",
     REASON_MANUAL: "Assumido manualmente pela equipe",
+    REASON_AUDIO: "Áudio que a IA não conseguiu entender — ouvir na conversa",
 }
 
 

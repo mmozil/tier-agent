@@ -28,6 +28,7 @@ const REASON_LABEL: Record<string, string> = {
   explicit_request: "Pediu humano",
   frustration: "Insatisfeito",
   repeated_loop: "Conversa travada",
+  audio_nao_compreendido: "Áudio para ouvir",
   manual: "Assumido",
 };
 
