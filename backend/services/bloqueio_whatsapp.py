@@ -19,7 +19,7 @@ import logging
 import httpx
 from sqlalchemy import delete, select
 
-from models import TaConversation, TaWaBloqueio
+from models import TaAgent, TaConnector, TaConversation, TaWaBloqueio
 from services.disparo_oficial import chave_tolerante, so_digitos
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,45 @@ async def conversa_do_numero(db, connector_id: int, numero: str | None) -> TaCon
     return next((c for c in linhas if chave_tolerante(c.external_id) == chave), None)
 
 
+async def numero_do_contato(db, tenant_id: int, conversa_id: int | None, numero: str | None) -> str | None:
+    """O número da pessoa que a aba Conversas do card mostra (22/12/2026, revisão).
+
+    O card guarda o ponteiro de UMA conversa (`conversa_id`), e a aba junta todas as conversas do mesmo contato.
+    O telefone do cadastro pode ser outro (celular × telefone). Por isso o número sai do ponteiro quando ele é
+    telefone de verdade. Conversa de outro tenant, `@lid` do Baileys (320 em 22/12, não é telefone), grupo e
+    webchat caem no telefone do cadastro."""
+    if conversa_id:
+        conv = await db.get(TaConversation, conversa_id)
+        ag = await db.get(TaAgent, conv.agent_id) if conv else None
+        ext = (conv.external_id or "") if conv else ""
+        if (
+            ag is not None
+            and ag.tenant_id == tenant_id
+            and conv.connector_kind in ("whatsapp", "whatsapp_cloud")
+            and "@lid" not in ext
+            and "@g.us" not in ext
+            and len(so_digitos(ext.split("@")[0])) >= 10
+        ):
+            return ext.split("@")[0]
+    return numero
+
+
+async def conector_do_registro(db, tenant_id: int, connector_id: int) -> TaConnector | None:
+    """O conector oficial onde o número foi bloqueado, se ainda ativo e deste tenant: o desbloqueio vai pelo
+    mesmo número oficial que bloqueou."""
+    r = await db.execute(
+        select(TaConnector)
+        .join(TaAgent, TaConnector.agent_id == TaAgent.id)
+        .where(
+            TaConnector.id == connector_id,
+            TaAgent.tenant_id == tenant_id,
+            TaConnector.kind == "whatsapp_cloud",
+            TaConnector.enabled.is_(True),
+        )
+    )
+    return r.scalars().first()
+
+
 async def bloqueio_do_numero(db, tenant_id: int, numero: str | None) -> TaWaBloqueio | None:
     """O registro de bloqueio deste número em qualquer conector do tenant (para a tela mostrar o estado)."""
     chave = chave_tolerante(numero)
@@ -136,10 +175,29 @@ async def bloquear(
     from services.connectors.base import ConnectorConfig
 
     conv = await conversa_do_numero(db, conn.id, numero)
-    alvo = so_digitos(conv.external_id if conv else numero)
+    registro = None
+    if desbloquear:
+        # Desbloqueia o MESMO número que foi à Meta no bloqueio: o do cadastro pode estar sem o 55 (revisão 22/12).
+        chave_pedida = chave_tolerante(numero)
+        if chave_pedida:
+            registro = (
+                await db.execute(
+                    select(TaWaBloqueio)
+                    .where(TaWaBloqueio.connector_id == conn.id, TaWaBloqueio.chave == chave_pedida)
+                    .order_by(TaWaBloqueio.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+    alvo = so_digitos(registro.numero if registro is not None else (conv.external_id if conv else ""))
     if not alvo:
-        raise Recusa("sem_numero", "O contato não tem telefone.", "cadastre o celular no contato.")
-    if conv is None and not desbloquear:
+        if desbloquear:
+            raise Recusa(
+                "nao_bloqueado",
+                "Este número não está bloqueado pelo sistema.",
+                "se foi bloqueado direto na Meta, desbloqueie por lá.",
+            )
+        if not so_digitos(numero):
+            raise Recusa("sem_numero", "O contato não tem telefone.", "cadastre o celular no contato.")
         raise Recusa(
             "sem_conversa",
             "Esta pessoa nunca escreveu para o número oficial.",
@@ -171,6 +229,8 @@ async def bloquear(
 
     chave = chave_tolerante(alvo)
     await db.execute(delete(TaWaBloqueio).where(TaWaBloqueio.connector_id == conn.id, TaWaBloqueio.chave == chave))
+    if registro is not None:
+        await db.execute(delete(TaWaBloqueio).where(TaWaBloqueio.id == registro.id))
     if not desbloquear:
         db.add(
             TaWaBloqueio(

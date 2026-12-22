@@ -156,6 +156,8 @@ async def cloud_send_template(
 class CloudBloqueioIn(BaseModel):
     tenant_id: int
     to: str
+    # ponteiro do card (ta_conversation.id): o número sai dele quando é telefone — o mesmo da aba Conversas
+    conversa_id: int | None = None
     desbloquear: bool = False
     agent_id: int | None = None
     motivo: str | None = None
@@ -178,14 +180,23 @@ async def cloud_block(
     from services import bloqueio_whatsapp as B
 
     _check_secret(x_tier_integration_secret)
-    conn = await _resolve_cloud_connector(db, body.tenant_id, body.agent_id)
+    numero = await B.numero_do_contato(db, body.tenant_id, body.conversa_id, body.to)
+    conn = None
+    if body.desbloquear:
+        # desbloqueio pelo mesmo número oficial que bloqueou (com mais de um oficial no tenant, o `.first()` do
+        # `_resolve_cloud_connector` poderia cair em outro)
+        reg = await B.bloqueio_do_numero(db, body.tenant_id, numero)
+        if reg is not None:
+            conn = await B.conector_do_registro(db, body.tenant_id, reg.connector_id)
+    if conn is None:
+        conn = await _resolve_cloud_connector(db, body.tenant_id, body.agent_id)
     try:
         return await B.bloquear(
             db,
             tenant_id=body.tenant_id,
             conn=conn,
             cfg=json.loads(decrypt(conn.config_json_enc)),
-            numero=body.to,
+            numero=numero,
             desbloquear=body.desbloquear,
             motivo=body.motivo,
             quem=body.quem,
@@ -197,6 +208,7 @@ async def cloud_block(
 class CloudBloqueioStatusIn(BaseModel):
     tenant_id: int
     to: str
+    conversa_id: int | None = None
 
 
 @router.post("/whatsapp-cloud/block-status")
@@ -205,11 +217,16 @@ async def cloud_block_status(
     x_tier_integration_secret: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Este número está bloqueado no WhatsApp oficial do tenant? `{bloqueado, quem, em, motivo}`."""
+    """Este número está bloqueado no WhatsApp oficial do tenant? `{bloqueado, quem, em, motivo}`.
+
+    Tenant sem oficial ativo → **409** (o mesmo do bloqueio), e o ERP esconde o botão: sem isso a conta só com
+    Baileys via «Bloquear» e todo clique falhava (revisão 22/12)."""
     from services import bloqueio_whatsapp as B
 
     _check_secret(x_tier_integration_secret)
-    b = await B.bloqueio_do_numero(db, body.tenant_id, body.to)
+    await _resolve_cloud_connector(db, body.tenant_id)
+    numero = await B.numero_do_contato(db, body.tenant_id, body.conversa_id, body.to)
+    b = await B.bloqueio_do_numero(db, body.tenant_id, numero)
     if b is None:
         return {"bloqueado": False}
     return {

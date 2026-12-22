@@ -54,12 +54,25 @@ class _Cli:
         return _Resp(_Cli.resposta)
 
 
+class _Res:
+    def __init__(self, v):
+        self.v = v
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self.v
+
+
 class _Db:
-    def __init__(self):
+    def __init__(self, registro=None):
         self.adicionados, self.commits, self.execs = [], 0, 0
+        self.registro = registro
 
     async def execute(self, *a, **k):
         self.execs += 1
+        return _Res(self.registro)
 
     def add(self, o):
         self.adicionados.append(o)
@@ -68,7 +81,7 @@ class _Db:
         self.commits += 1
 
 
-def _rodar(monkeypatch, resposta, *, conv="5511987654321", desbloquear=False):
+def _rodar(monkeypatch, resposta, *, conv="5511987654321", desbloquear=False, registro=None):
     _Cli.chamadas, _Cli.resposta = [], resposta
     monkeypatch.setattr(B.httpx, "AsyncClient", _Cli)
 
@@ -76,7 +89,7 @@ def _rodar(monkeypatch, resposta, *, conv="5511987654321", desbloquear=False):
         return SimpleNamespace(id=4280, external_id=conv) if conv else None
 
     monkeypatch.setattr(B, "conversa_do_numero", _conv)
-    db = _Db()
+    db = _Db(registro)
     # laço próprio: `asyncio.run` desliga o laço padrão, que os testes dos callbacks reaproveitam
     laco = asyncio.new_event_loop()
     try:
@@ -110,7 +123,56 @@ def test_bloqueia_pelo_numero_da_conversa_e_registra(monkeypatch):
 def test_desbloquear_usa_delete_e_apaga_o_registro(monkeypatch):
     r, db = _rodar(monkeypatch, {"block_users": {"removed_users": [{"input": "+5511987654321"}]}}, desbloquear=True)
     assert _Cli.chamadas[0][0] == "DELETE" and r["bloqueado"] is False
-    assert db.adicionados == [] and db.execs == 1 and db.commits == 1
+    # 1 leitura do registro + 1 delete pela chave
+    assert db.adicionados == [] and db.execs == 2 and db.commits == 1
+
+
+def test_desbloquear_vai_pelo_numero_gravado_mesmo_sem_conversa(monkeypatch):
+    # revisão 22/12: sem conversa, ia o telefone do cadastro («(11) 8765-4321» → +118765…, número dos EUA)
+    reg = SimpleNamespace(id=9, numero="5511987654321")
+    r, db = _rodar(
+        monkeypatch, {"block_users": {"removed_users": [{"input": "+5511987654321"}]}}, conv=None, desbloquear=True, registro=reg
+    )
+    metodo, _url, corpo = _Cli.chamadas[0]
+    assert metodo == "DELETE" and corpo["block_users"] == [{"user": "+5511987654321"}]
+    assert r["bloqueado"] is False and db.execs == 3  # leitura + delete pela chave + delete do registro
+
+
+def test_desbloquear_sem_registro_nem_conversa_explica(monkeypatch):
+    with pytest.raises(B.Recusa) as e:
+        _rodar(monkeypatch, {}, conv=None, desbloquear=True)
+    assert e.value.codigo == "nao_bloqueado" and _Cli.chamadas == []
+
+
+class _DbGet:
+    def __init__(self, objs):
+        self.objs = objs
+
+    async def get(self, modelo, id_):
+        return self.objs.get((modelo.__name__, id_))
+
+
+def _numero(objs, conversa_id, numero="(11) 8765-4321"):
+    laco = asyncio.new_event_loop()
+    try:
+        return laco.run_until_complete(B.numero_do_contato(_DbGet(objs), 17, conversa_id, numero))
+    finally:
+        laco.close()
+
+
+def test_numero_sai_do_ponteiro_do_card_quando_e_telefone():
+    ag = SimpleNamespace(tenant_id=17)
+    conv = SimpleNamespace(agent_id=26, connector_kind="whatsapp", external_id="5511912345678@s.whatsapp.net")
+    objs = {("TaConversation", 7): conv, ("TaAgent", 26): ag}
+    assert _numero(objs, 7) == "5511912345678"
+    # @lid do Baileys não é telefone: cai no cadastro
+    conv.external_id = "123456789012345@lid"
+    assert _numero(objs, 7) == "(11) 8765-4321"
+    # conversa de outro tenant: cai no cadastro
+    conv.external_id, ag.tenant_id = "5511912345678", 3
+    assert _numero(objs, 7) == "(11) 8765-4321"
+    # sem ponteiro / ponteiro que não existe
+    assert _numero(objs, None) == "(11) 8765-4321" and _numero(objs, 99) == "(11) 8765-4321"
 
 
 def test_fora_da_janela_explica_o_que_fazer(monkeypatch):

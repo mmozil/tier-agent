@@ -409,6 +409,17 @@ async def mirror_pet_conversations_job() -> None:
         logger.exception("mirror_pet_conversations_job falhou")
 
 
+async def _bloqueado_ou_descartado(db, conv: TaConversation) -> bool:
+    """22/12/2026 (CCDA) — número bloqueado pela equipe no oficial, ou contato que o CRM jogou fora: o follow-up
+    (cadência e nudge único) não insiste. Best-effort no CRM, como a visita marcada."""
+    from services import bloqueio_whatsapp as _bloq
+    from services.callbacks import _contato_descartado
+
+    if await _bloq.esta_bloqueado(db, conv.connector_id, conv.external_id):
+        return True
+    return await _contato_descartado(db, conv)
+
+
 async def _no_horario_da_ia(db, conv: TaConversation) -> bool:
     """O número da conversa está no horário da IA? (10/11/2026). Na dúvida, sim — o envio
     tem as outras travas; um erro de leitura aqui não pode parar a cadência inteira."""
@@ -769,17 +780,6 @@ async def followup_inactivity_job() -> None:
                             continue  # etapa ainda não venceu
                         if step > 0 and conv.last_followup_at and now < conv.last_followup_at + timedelta(hours=20):
                             continue  # espaçamento mínimo: conversa velha não leva a cadência inteira de uma vez
-                        # 22/12/2026 — número bloqueado pela equipe, ou contato que o CRM jogou fora (card perdido
-                        # como «Clicou errado» / na lixeira, sem outro aberto): não insiste. Só olha quando a
-                        # etapa venceu, para não perguntar ao CRM por toda conversa a cada tique.
-                        from services import bloqueio_whatsapp as _bloq
-                        from services.callbacks import _contato_descartado
-
-                        if await _bloq.esta_bloqueado(db, conv.connector_id, conv.external_id) or (
-                            await _contato_descartado(db, conv)
-                        ):
-                            logger.info("followup: conv %s pulada — número bloqueado ou contato descartado", conv.id)
-                            continue
                         passo = efetiva[step]
                         msg = passo["msg"]
                         perda = passo.get("perda")
@@ -797,6 +797,20 @@ async def followup_inactivity_job() -> None:
                                 perda=perda,
                             )
                             houve = True
+                            continue
+                        # 22/12/2026 — número bloqueado pela equipe, ou contato que o CRM jogou fora (card perdido
+                        # como «Clicou errado» / na lixeira, sem outro aberto): não insiste. Fica DEPOIS do
+                        # encerramento (que só registra a perda, sem mensagem) e CONSOME a etapa sem enviar —
+                        # senão a conversa voltava a cada tique com uma consulta ao CRM (revisão 22/12).
+                        if await _bloqueado_ou_descartado(db, conv):
+                            logger.info(
+                                "followup: conv %s etapa %s pulada — número bloqueado ou contato descartado",
+                                conv.id,
+                                step,
+                            )
+                            conv.followup_step = step + 1
+                            conv.last_followup_at = now
+                            await db.commit()
                             continue
                         # 10/11/2026 — fora do horário da IA do número: espera o horário
                         # abrir, SEM consumir a etapa (a marca logo abaixo a consumiria).
@@ -867,6 +881,12 @@ async def followup_inactivity_job() -> None:
                 for conv in convs:
                     if not await _no_horario_da_ia(db, conv):
                         continue  # fora do horário da IA do número: tenta no próximo ciclo
+                    if await _bloqueado_ou_descartado(db, conv):
+                        # 22/12/2026 — mesma trava da cadência; marca o período como feito, sem enviar
+                        logger.info("followup: conv %s pulada — número bloqueado ou contato descartado", conv.id)
+                        conv.last_followup_at = now
+                        await db.commit()
+                        continue
                     conv.last_followup_at = now  # claim antes do envio (ver acima)
                     await db.commit()
                     if await _send_proactive(db, conv, message):

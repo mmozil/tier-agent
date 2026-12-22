@@ -1015,3 +1015,57 @@ def test_followup_pula_conversa_do_oficial_sem_janela(sessao, monkeypatch, caplo
         _rodar(scheduler.followup_inactivity_job())
     assert sorted(enviados) == [2, 4]  # 1 (disparo sem resposta) e 3 (janela de 30 h) ficaram de fora
     assert any("2 conversa(s) do WhatsApp oficial" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("modo", ["legado", "cadencia"])
+def test_followup_nao_insiste_com_bloqueado_ou_descartado(sessao, monkeypatch, modo):
+    """22/12/2026 (CCDA, revisão): número bloqueado ou contato descartado no CRM não recebe follow-up — no nudge
+    único também, não só na cadência — e a etapa/período conta como feito, para não perguntar ao CRM a cada tique."""
+    import scheduler
+
+    fixo = datetime(2026, 11, 11, 15, 0)
+
+    class _Relogio(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixo.replace(tzinfo=scheduler.UTC).astimezone(tz) if tz else fixo
+
+    monkeypatch.setattr(scheduler, "datetime", _Relogio)
+    _semear_followup(sessao, fixo)
+    params = [TaRuntimeParam(escopo="tenant", escopo_id=17, key="followup_enabled", value="true")]
+    if modo == "legado":
+        params.append(TaRuntimeParam(escopo="tenant", escopo_id=17, key="followup_hours", value="1"))
+    else:
+        cadencia = json.dumps([{"h": 1, "msg": "Oi {nome}"}])
+        params.append(TaRuntimeParam(escopo="tenant", escopo_id=17, key="followup_cadence", value=cadencia))
+    sessao.add_all(params)
+    sessao.commit()
+    enviados = []
+
+    @asynccontextmanager
+    async def _ctx():
+        yield _Db(sessao)
+
+    async def _envia(_db, conv, _texto):
+        enviados.append(conv.id)
+        return True
+
+    async def _sim(*_a, **_k):
+        return True
+
+    async def _trava(_db, conv):
+        return conv.id == 2
+
+    monkeypatch.setattr(scheduler, "db_context", _ctx)
+    monkeypatch.setattr(scheduler, "_send_proactive", _envia)
+    monkeypatch.setattr(scheduler, "_no_horario_da_ia", _sim)
+    monkeypatch.setattr(scheduler, "_cascatas_ligadas", lambda _t: False)
+    monkeypatch.setattr(scheduler, "_bloqueado_ou_descartado", _trava)
+
+    _rodar(scheduler.followup_inactivity_job())
+    assert enviados == [4]
+    conv2 = sessao.get(TaConversation, 2)
+    sessao.refresh(conv2)
+    assert conv2.last_followup_at is not None
+    if modo == "cadencia":
+        assert conv2.followup_step == 1
