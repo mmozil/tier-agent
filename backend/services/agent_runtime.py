@@ -1981,6 +1981,17 @@ async def handle_inbound_message(
         db, conversation_id=conv.id, tenant_id=agent.tenant_id, role="user", tokens_in=0,
         content=text_content, attachments_json=_att or None,
     )
+    # 22/12/2026 (M7): o anúncio do clique vira fato do contato ANTES da rajada. A 1ª mensagem do clique é
+    # a única que traz a origem, e é justamente ela que cede a vez quando o cliente manda duas seguidas.
+    from services import contexto_anuncio
+
+    _contexto_anuncio_ligado = await contexto_anuncio.ligado(agent.id)
+    if _contexto_anuncio_ligado and origem_canal:
+        from zoneinfo import ZoneInfo as _ZIa
+
+        await contexto_anuncio.guardar(
+            agent.tenant_id, agent.id, external_chat_id, origem_canal, datetime.now(_ZIa("America/Sao_Paulo"))
+        )
     _cron.marca("conversa")
 
     # ─── A família avisou que se atrasa ou que não vem à visita? (15/12/2026, CCDA) ───
@@ -2262,6 +2273,10 @@ async def handle_inbound_message(
         external_chat_id=external_chat_id,
         sender_name=sender_name,
     )
+    if _contexto_anuncio_ligado:  # 22/12/2026 (M7): o anúncio que a pessoa clicou, guardado no 1º turno
+        _blk_anuncio = await contexto_anuncio.bloco(agent.id, external_chat_id)
+        if _blk_anuncio:
+            system_prompt = f"{system_prompt}\n\n{_blk_anuncio}"
 
     # DevOps: injeta os últimos alertas/incidentes REAIS no contexto, pra responder
     # "qual o último alerta?" direto — sem mandar o usuário rodar comando no servidor.
