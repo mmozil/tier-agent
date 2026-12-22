@@ -30,6 +30,7 @@ from models import (
     TaMessageLog,
     TaRuntimeParam,
     TaTenant,
+    TaWaBloqueio,
     TaWaDescadastro,
 )
 from services import callbacks as C
@@ -520,6 +521,7 @@ TABELAS = [
     TaMessageLog,
     TaRuntimeParam,
     TaWaDescadastro,
+    TaWaBloqueio,
     TaCallbackEnvio,
 ]
 
@@ -700,6 +702,27 @@ def test_ciclo_descadastrado_nao_recebe(sessao, envios):
     sessao.commit()
     r = _rodar(C.rodar_ciclo(_Db(sessao)))
     assert r["bloqueados"] == {"descadastrado": 1} and envios["textos"] == []
+
+
+def test_ciclo_numero_bloqueado_nao_recebe(sessao, envios):
+    # 22/12/2026 (CCDA): a equipe bloqueou o número no oficial — nenhum lembrete sai, sem perguntar à Meta.
+    _semear(sessao, falas=[("user", "7 ano", 31), ("assistant", LINK_7, 30.9)])
+    conn = sessao.query(TaConnector).first()
+    sessao.add(TaWaBloqueio(tenant_id=17, connector_id=conn.id, numero=WA, chave="1187654321", quem="Augusto"))
+    sessao.commit()
+    r = _rodar(C.rodar_ciclo(_Db(sessao)))
+    assert r["bloqueados"] == {"bloqueado": 1} and envios["textos"] == []
+
+
+def test_ciclo_contato_descartado_no_crm_nao_recebe(sessao, envios, monkeypatch):
+    # 22/12/2026 (CCDA): card perdido como «Clicou errado» (ou na lixeira) e nenhum aberto — o CRM diz «descartado».
+    async def _descartado(_db, _conv):
+        return True
+
+    monkeypatch.setattr(C, "_contato_descartado", _descartado)
+    _semear(sessao, falas=[("user", "oi", 61), ("assistant", ABERTURA, 60.9)])
+    r = _rodar(C.rodar_ciclo(_Db(sessao)))
+    assert r["bloqueados"] == {"contato_descartado": 1} and envios["textos"] == []
 
 
 def test_ciclo_oficial_fora_da_janela_de_24h_nao_manda_e_loga(sessao, envios, caplog):

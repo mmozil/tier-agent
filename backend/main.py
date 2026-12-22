@@ -598,6 +598,18 @@ async def _ensure_disparo_oficial_tables():
                 " criado_em TIMESTAMP NOT NULL DEFAULT now())",
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_ta_wa_descadastro_tenant_chave"
                 " ON ta_wa_descadastro (tenant_id, chave)",
+                # 22/12/2026 — quem a equipe bloqueou no número oficial (ver services/bloqueio_whatsapp.py)
+                "CREATE TABLE IF NOT EXISTS ta_wa_bloqueio ("
+                " id SERIAL PRIMARY KEY,"
+                " tenant_id INTEGER NOT NULL,"
+                " connector_id INTEGER NOT NULL,"
+                " numero VARCHAR(32) NOT NULL,"
+                " chave VARCHAR(32) NOT NULL,"
+                " motivo VARCHAR(255),"
+                " quem VARCHAR(120),"
+                " criado_em TIMESTAMP NOT NULL DEFAULT now())",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_ta_wa_bloqueio_conector_chave"
+                " ON ta_wa_bloqueio (connector_id, chave)",
                 "CREATE TABLE IF NOT EXISTS ta_wa_envio_status ("
                 " id BIGSERIAL PRIMARY KEY,"
                 " wamid VARCHAR(128) NOT NULL,"

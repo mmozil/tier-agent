@@ -947,6 +947,29 @@ class TaWaDescadastro(Base):
     criado_em: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class TaWaBloqueio(Base):
+    """Número bloqueado no WhatsApp oficial pela equipe (22/12/2026, CCDA — pedido do Augusto).
+
+    O bloqueio é da META (`POST /{phone_number_id}/block_users`): a pessoa não consegue mais escrever para
+    aquele número e a empresa não consegue mandar nada para ela. Esta tabela é só o registro de quem bloqueou,
+    quando e por quê — e o que faz os lembretes (callbacks) pararem sem perguntar à Meta. Desbloquear apaga a
+    linha. `chave` = DDD + 8 últimos dígitos (`disparo_oficial.chave_tolerante`), por conector.
+    Tabela criada em runtime (`main._ensure_disparo_oficial_tables`).
+    """
+
+    __tablename__ = "ta_wa_bloqueio"
+    __table_args__ = (UniqueConstraint("connector_id", "chave", name="uq_ta_wa_bloqueio_conector_chave"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    connector_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    numero: Mapped[str] = mapped_column(String(32), nullable=False)  # só dígitos, como foi à Meta
+    chave: Mapped[str] = mapped_column(String(32), nullable=False)
+    motivo: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    quem: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    criado_em: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 class TaCallbackEnvio(Base):
     """Passo de callback já decidido numa conversa (11/11/2026) — uma linha por (conversa, passo).
 

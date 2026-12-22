@@ -782,6 +782,29 @@ async def _enviados(db, conversation_id: int) -> dict[str, Envio]:
     return {p: Envio(status=s, enviado_em=em) for p, s, em in linhas}
 
 
+async def _contato_descartado(db, conv) -> bool:
+    """O CRM jogou o contato fora (22/12/2026, CCDA): o card dele foi perdido com um motivo que vai para a
+    lixeira («Clicou errado») ou está na lixeira, e não há outro card aberto. Antes os lembretes seguiam
+    saindo — duas conversas receberam lembrete depois do «Clicou errado» (4280 e 4303).
+
+    🚨 Best-effort, como a visita marcada: CRM fora do ar = segue mandando (o erro de sempre, não um novo)."""
+    try:
+        import httpx
+
+        from services.agenda_tools import _base_url, get_agenda_slug
+
+        slug = await get_agenda_slug(db, conv.agent_id)
+        telefone = (conv.external_id or "").split("@")[0]
+        if not slug or not telefone:
+            return False
+        async with httpx.AsyncClient(timeout=10.0) as cli:
+            r = await cli.get(f"{_base_url()}/{slug}/contato-descartado", params={"telefone": telefone})
+        return r.status_code == 200 and bool((r.json() or {}).get("descartado"))
+    except Exception:  # noqa: BLE001
+        logger.debug("callbacks: CRM não respondeu se o contato da conversa %s foi descartado", conv.id)
+        return False
+
+
 async def _bloqueio(db, conv, cfg: Config, tenant_id: int, msgs: list[Msg], agora: datetime):
     """(motivo, None) se não pode mandar agora; (None, conector) se pode. A ordem importa pouco:
     qualquer trava segura o envio."""
@@ -800,6 +823,12 @@ async def _bloqueio(db, conv, cfg: Config, tenant_id: int, msgs: list[Msg], agor
         return "janela_24h_fechada", None
     if await disparo_oficial.esta_descadastrado(db, tenant_id, conv.external_id):
         return "descadastrado", None
+    from services import bloqueio_whatsapp
+
+    if await bloqueio_whatsapp.esta_bloqueado(db, conv.connector_id, conv.external_id):
+        return "bloqueado", None
+    if await _contato_descartado(db, conv):
+        return "contato_descartado", None
     if cfg.parar_se_visita_marcada:
         ctx = await _sched._cascata_contexto(db, conv)  # best-effort: CRM fora = segue, como a cascata
         if ctx.get("visita_marcada"):

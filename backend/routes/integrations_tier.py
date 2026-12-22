@@ -153,6 +153,73 @@ async def cloud_send_template(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, e.detalhe) from e
 
 
+class CloudBloqueioIn(BaseModel):
+    tenant_id: int
+    to: str
+    desbloquear: bool = False
+    agent_id: int | None = None
+    motivo: str | None = None
+    quem: str | None = None
+
+
+@router.post("/whatsapp-cloud/block")
+async def cloud_block(
+    body: CloudBloqueioIn,
+    x_tier_integration_secret: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bloqueia (ou desbloqueia) um número no WhatsApp oficial do tenant (22/12/2026, CCDA).
+
+    Contrato com o ERP:
+    - sucesso → `{ok, bloqueado, conversation_id}`;
+    - não deu → **422** `{"detail": {"codigo", "mensagem", "o_que_fazer", "meta_code"?}}`. O caso comum é
+      `fora_da_janela` (a Meta só bloqueia quem escreveu nas últimas 24 h).
+    """
+    from services import bloqueio_whatsapp as B
+
+    _check_secret(x_tier_integration_secret)
+    conn = await _resolve_cloud_connector(db, body.tenant_id, body.agent_id)
+    try:
+        return await B.bloquear(
+            db,
+            tenant_id=body.tenant_id,
+            conn=conn,
+            cfg=json.loads(decrypt(conn.config_json_enc)),
+            numero=body.to,
+            desbloquear=body.desbloquear,
+            motivo=body.motivo,
+            quem=body.quem,
+        )
+    except B.Recusa as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, e.detalhe()) from e
+
+
+class CloudBloqueioStatusIn(BaseModel):
+    tenant_id: int
+    to: str
+
+
+@router.post("/whatsapp-cloud/block-status")
+async def cloud_block_status(
+    body: CloudBloqueioStatusIn,
+    x_tier_integration_secret: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Este número está bloqueado no WhatsApp oficial do tenant? `{bloqueado, quem, em, motivo}`."""
+    from services import bloqueio_whatsapp as B
+
+    _check_secret(x_tier_integration_secret)
+    b = await B.bloqueio_do_numero(db, body.tenant_id, body.to)
+    if b is None:
+        return {"bloqueado": False}
+    return {
+        "bloqueado": True,
+        "quem": b.quem,
+        "motivo": b.motivo,
+        "em": b.criado_em.isoformat() if b.criado_em else None,
+    }
+
+
 class CloudStatusIn(BaseModel):
     tenant_id: int
     message_ids: list[str]

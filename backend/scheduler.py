@@ -769,6 +769,17 @@ async def followup_inactivity_job() -> None:
                             continue  # etapa ainda não venceu
                         if step > 0 and conv.last_followup_at and now < conv.last_followup_at + timedelta(hours=20):
                             continue  # espaçamento mínimo: conversa velha não leva a cadência inteira de uma vez
+                        # 22/12/2026 — número bloqueado pela equipe, ou contato que o CRM jogou fora (card perdido
+                        # como «Clicou errado» / na lixeira, sem outro aberto): não insiste. Só olha quando a
+                        # etapa venceu, para não perguntar ao CRM por toda conversa a cada tique.
+                        from services import bloqueio_whatsapp as _bloq
+                        from services.callbacks import _contato_descartado
+
+                        if await _bloq.esta_bloqueado(db, conv.connector_id, conv.external_id) or (
+                            await _contato_descartado(db, conv)
+                        ):
+                            logger.info("followup: conv %s pulada — número bloqueado ou contato descartado", conv.id)
+                            continue
                         passo = efetiva[step]
                         msg = passo["msg"]
                         perda = passo.get("perda")
