@@ -2284,6 +2284,91 @@ def _telefone_da_conversa(conv: TaConversation) -> str | None:
     return chave_do_contato(conv.external_id, conv.connector_kind) or None
 
 
+class BloqueioConversaIn(BaseModel):
+    desbloquear: bool = False
+
+
+async def _oficial_da_conversa(db: AsyncSession, conv: TaConversation, tenant_id: int):
+    """O número oficial (Cloud API) por onde a conversa anda, deste tenant e ligado; senão None. Bloqueio é coisa
+    da Meta: conversa em número comum (Baileys) não tem o que bloquear por aqui."""
+    if conv.connector_kind != "whatsapp_cloud":
+        return None
+    from services.proactive import conector_da_conversa
+
+    conn = await conector_da_conversa(db, conv)
+    if conn is None or conn.kind != "whatsapp_cloud" or not conn.enabled:
+        return None
+    if conn.agent_id not in await _tenant_agent_ids(db, tenant_id):
+        return None
+    return conn
+
+
+@router.get("/{conversation_id}/bloqueio", response_model=dict)
+async def bloqueio_da_conversa(
+    conversation_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """O contato desta conversa está bloqueado no WhatsApp oficial? `{disponivel, bloqueado, quem, em}`.
+
+    23/12/2026 (CCDA, Augusto): o «Bloquear» também no topo da conversa, não só no card do CRM. `disponivel: false`
+    = conversa fora do número oficial (a tela esconde o botão)."""
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    conn = await _oficial_da_conversa(db, conv, user.tenant_id)
+    if conn is None:
+        return {"disponivel": False, "bloqueado": False}
+    from services import bloqueio_whatsapp as B
+
+    # O bloqueio da Meta (e a trava dos lembretes) vale para o NÚMERO oficial que bloqueou: o estado aqui é o do
+    # número desta conversa, não o de qualquer número do tenant (revisão 23/12).
+    if not await B.esta_bloqueado(db, conn.id, conv.external_id):
+        return {"disponivel": True, "bloqueado": False}
+    b = await B.bloqueio_do_numero(db, user.tenant_id, conv.external_id)
+    mesmo = b is not None and b.connector_id == conn.id
+    return {
+        "disponivel": True,
+        "bloqueado": True,
+        "quem": b.quem if mesmo else None,
+        "em": b.criado_em.isoformat() if mesmo and b.criado_em else None,
+    }
+
+
+@router.post("/{conversation_id}/bloqueio", response_model=dict)
+async def bloquear_conversa(
+    conversation_id: int,
+    body: BloqueioConversaIn,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bloqueia (ou desbloqueia) o contato no WhatsApp oficial, pelo número desta conversa. Mesmo serviço do botão
+    do card (`services/bloqueio_whatsapp`): a Meta só bloqueia quem escreveu nas últimas 24 h, e a recusa volta como
+    **422** `{"detail": {codigo, mensagem, o_que_fazer}}`. Bloquear e desbloquear saem pelo número oficial DESTA
+    conversa, que é onde o estado da tela é lido."""
+    if not user.tenant_id:
+        raise HTTPException(403, "Sem tenant")
+    conv = await _get_owned_conversation(db, conversation_id, user)
+    conn = await _oficial_da_conversa(db, conv, user.tenant_id)
+    if conn is None:
+        raise HTTPException(409, "Só dá para bloquear em conversa do WhatsApp oficial.")
+    from services import bloqueio_whatsapp as B
+
+    try:
+        return await B.bloquear(
+            db,
+            tenant_id=user.tenant_id,
+            conn=conn,
+            cfg=json.loads(decrypt(conn.config_json_enc)),
+            numero=conv.external_id,
+            desbloquear=body.desbloquear,
+            motivo=None if body.desbloquear else "Atendimento",
+            quem=getattr(user, "member_name", None) or user.email,
+        )
+    except B.Recusa as e:
+        raise HTTPException(422, e.detalhe()) from e
+
+
 @router.get("/{conversation_id}/crm/tarefas", response_model=dict)
 async def tarefas_do_crm(
     conversation_id: int,

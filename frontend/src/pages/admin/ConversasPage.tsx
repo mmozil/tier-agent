@@ -1702,6 +1702,53 @@ export default function ConversasPage() {
     }
   }
 
+  // 23/12/2026 (CCDA, Augusto): «Bloquear» também aqui, no topo da conversa — o mesmo bloqueio do card do CRM
+  // (`ta_wa_bloqueio`, e os lembretes param). Só em conversa do WhatsApp oficial: quem bloqueia é a Meta.
+  const [bloqueio, setBloqueio] = useState<{ conversa: number; disponivel: boolean; bloqueado: boolean; quem?: string | null } | null>(null);
+  const [bloqueando, setBloqueando] = useState(false);
+  const idOficialAberta = openConv?.connector_kind === "whatsapp_cloud" ? openConv.id : null;
+  useEffect(() => {
+    setBloqueio(null);
+    if (!idOficialAberta) return;
+    let vivo = true;
+    api
+      .get<{ disponivel: boolean; bloqueado: boolean; quem?: string | null }>(`/conversations/${idOficialAberta}/bloqueio`)
+      .then(({ data }) => { if (vivo) setBloqueio({ conversa: idOficialAberta, ...data }); })
+      .catch(() => { /* sem o estado, o botão não aparece: melhor que um botão que erra */ });
+    return () => { vivo = false; };
+  }, [idOficialAberta]);
+  async function alternarBloqueio(c: Conversation) {
+    if (bloqueando || !bloqueio || bloqueio.conversa !== c.id) return;
+    const desbloquear = bloqueio.bloqueado;
+    if (
+      !desbloquear &&
+      !(await confirmar({
+        titulo: "Bloquear este número?",
+        texto:
+          "A pessoa deixa de conseguir escrever para o número oficial, e nada sai por ele para ela (os lembretes automáticos também param). A Meta só bloqueia quem escreveu nas últimas 24 horas. Dá para desbloquear depois, aqui ou no card.",
+        confirmar: "Bloquear",
+        perigo: true,
+      }))
+    )
+      return;
+    setBloqueando(true);
+    try {
+      await api.post(`/conversations/${c.id}/bloqueio`, { desbloquear });
+      if (abertaRef.current === c.id) setBloqueio({ conversa: c.id, disponivel: true, bloqueado: !desbloquear, quem: null });
+      toast.success(desbloquear ? "Número desbloqueado." : "Número bloqueado no WhatsApp oficial.");
+    } catch (e) {
+      const d = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      const r = d && typeof d === "object" ? (d as { mensagem?: string; o_que_fazer?: string }) : null;
+      toast.error(
+        r?.mensagem
+          ? `${r.mensagem}${r.o_que_fazer ? ` O que fazer: ${r.o_que_fazer}` : ""}`
+          : erroDaApi(e) || "Não consegui falar com a Meta. Tente de novo.",
+      );
+    } finally {
+      setBloqueando(false);
+    }
+  }
+
   async function saveTags(convId: number, tags: string[]) {
     const norm: string[] = [];
     for (const t of tags) {
@@ -3216,6 +3263,11 @@ export default function ConversasPage() {
                     <span>{channelLabel(openConv.connector_kind)}</span>
                     <StatusBadge status={openConv.status} />
                     <PriorityBadge priority={openConv.priority} />
+                    {bloqueio?.bloqueado && bloqueio.conversa === openConv.id && (
+                      <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full bg-[#c0362c]/[0.08] text-[#c0362c] dark:bg-[#ff6b5e]/[0.12] dark:text-[#ff6b5e]">
+                        <Ban className="w-2.5 h-2.5" /> Bloqueado
+                      </span>
+                    )}
                     {assignedTeam && (
                       <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.07] text-[#262626]/[0.7] dark:text-[#cdd2da]">
                         <Users className="w-2.5 h-2.5" /> {assignedTeam.name}
@@ -3283,6 +3335,21 @@ export default function ConversasPage() {
                 {openConv.connector_kind === "whatsapp_cloud" && (
                   <Button variant="secondary" size="sm" onClick={() => setModeloNaConversa(openConv.id)} title="Enviar um modelo aprovado nesta conversa">
                     <FileText className="w-3.5 h-3.5" /> Enviar modelo
+                  </Button>
+                )}
+                {openConv.connector_kind === "whatsapp_cloud" && bloqueio?.disponivel && bloqueio.conversa === openConv.id && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void alternarBloqueio(openConv)}
+                    disabled={bloqueando}
+                    title={
+                      bloqueio.bloqueado
+                        ? `Bloqueado${bloqueio.quem ? ` por ${bloqueio.quem}` : ""}. Clique para desbloquear.`
+                        : "Bloquear o número no WhatsApp oficial"
+                    }
+                  >
+                    <Ban className="w-3.5 h-3.5" /> {bloqueio.bloqueado ? "Desbloquear" : "Bloquear"}
                   </Button>
                 )}
                 {openConv.connector_kind === "whatsapp_cloud" && (
