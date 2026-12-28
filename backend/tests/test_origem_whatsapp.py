@@ -50,6 +50,8 @@ def test_anuncio_traz_id_app_e_link():
     assert s["anuncio_app"] == "instagram"
     assert s["anuncio_url"].endswith("/DZIn1NTDIXJ/")
     assert s["ctwa"] is True
+    # APP-722: o valor do clique viaja junto, não só o «sim/não».
+    assert s["ctwa_clid"] == "AfjPnvLZ_cNhpinhoMmILuqX8clslOy"
 
 
 def test_link_do_whatsapp():
@@ -117,6 +119,7 @@ def test_oficial_traz_o_anuncio_no_mesmo_formato_do_motor():
         "anuncio_url": "https://www.instagram.com/p/DU6vl_rADMB/",
         "anuncio_texto": "O equilíbrio perfeito entre design, conforto e concentração.",
         "ctwa": True,
+        "ctwa_clid": "AfjqKBoeI565DrJhuhoDh9CyrrkbZ",
     }
 
 
@@ -147,3 +150,11 @@ def test_oficial_sem_marca_nao_inventa():
 def test_oficial_sem_texto_do_anuncio_usa_o_titulo():
     ref = {**REFERRAL["referral"], "body": ""}
     assert sinal_do_referral({"referral": ref})["anuncio_texto"] == "M7 Ambientes"
+
+
+def test_publicacao_sem_clique_nao_manda_chave_vazia():
+    """Sem clique, a chave nem aparece: string vazia sai na limpeza, como as outras."""
+    ref = {"source_type": "post", "source_id": "999", "source_url": "https://www.instagram.com/p/x/"}
+    assert "ctwa_clid" not in sinal_do_referral({"referral": ref})
+    assert "ctwa_clid" not in (sinal_de_origem(LINK) or {})
+

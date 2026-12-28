@@ -22,6 +22,8 @@ from __future__ import annotations
 import unicodedata
 
 _TAMANHO_DO_TEXTO = 300
+#: O `ctwa_clid` medido tem ~200 caracteres; o teto só evita guardar lixo sem fim.
+_TAMANHO_DO_CLIQUE = 1000
 
 
 def sem_invisiveis(texto: str | None) -> str:
@@ -60,6 +62,10 @@ def sinal_de_origem(msg: dict | None) -> dict | None:
         "anuncio_url": anuncio.get("sourceUrl"),
         "anuncio_texto": (anuncio.get("body") or "")[:_TAMANHO_DO_TEXTO],
         "ctwa": bool(anuncio.get("ctwaClid") or ctx.get("ctwaClid")),
+        # 28/12/2026 (APP-722): o VALOR do clique. A Meta só aceita a conversão de volta com
+        # ele; antes ia só o «sim/não» e o código era jogado fora. `ctwa` continua: quem lê
+        # «veio de anúncio» (contexto do anúncio, regra da conta) usa o booleano.
+        "ctwa_clid": str(anuncio.get("ctwaClid") or ctx.get("ctwaClid") or "")[:_TAMANHO_DO_CLIQUE],
     }
     limpo = {k: v for k, v in sinal.items() if v}
     return limpo or None
@@ -88,6 +94,8 @@ def sinal_do_referral(mensagem: dict | None) -> dict | None:
         "anuncio_url": url,
         "anuncio_texto": str(ref.get("body") or ref.get("headline") or "").strip()[:_TAMANHO_DO_TEXTO],
         "ctwa": bool(ref.get("ctwa_clid")),
+        # 28/12/2026 (APP-722): o valor do clique, para a conversão voltar à Meta (ver acima).
+        "ctwa_clid": str(ref.get("ctwa_clid") or "")[:_TAMANHO_DO_CLIQUE],
     }
     limpo = {k: v for k, v in sinal.items() if v}
     return limpo or None
