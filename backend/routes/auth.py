@@ -3,7 +3,7 @@
 import logging
 
 import httpx
-from fastapi import APIRouter, Cookie, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Cookie, Depends, File, HTTPException, Request, Response, UploadFile
 from google.auth.transport import requests as google_requests
 from jose import JWTError, jwt
 from google.oauth2 import id_token as google_id_token
@@ -135,18 +135,43 @@ async def signup(
     )
 
 
+def _em_espera(trava: tuple[str, int]) -> HTTPException:
+    from services import login_tentativas
+
+    motivo, segundos = trava
+    return HTTPException(429, login_tentativas.mensagem(motivo, segundos), headers={"Retry-After": str(segundos)})
+
+
+async def _senha_errada(ip: str, email: str) -> HTTPException:
+    """Conta o erro e devolve o que responder: 401, ou 429 se este erro travou."""
+    from services import login_tentativas
+
+    trava = await login_tentativas.registrar_erro(ip, email)
+    return _em_espera(trava) if trava else HTTPException(401, "Credenciais inválidas")
+
+
 @router.post("/login", response_model=AuthOut)
 async def login(
     payload: LoginIn,
+    request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
     tier_session: str | None = Cookie(default=None),
 ):
-    # 1) dono (TaTenant) — login original, inalterado
+    # Trava de senha errada (31/12/2026), antes de conferir a senha: services/login_tentativas.py
+    from services import login_tentativas
+
+    ip = login_tentativas.ip_do_pedido(request)
+    trava = await login_tentativas.espera(ip, payload.email)
+    if trava:
+        raise _em_espera(trava)
+
+    # 1) dono (TaTenant)
     tenant = await _find_tenant(db, payload.email)
     if tenant:
         if not tenant.password_hash or not pwd_ctx.verify(payload.password, tenant.password_hash):
-            raise HTTPException(401, "Credenciais inválidas")
+            raise await _senha_errada(ip, payload.email)
+        await login_tentativas.registrar_acerto(ip, payload.email)
         token = create_token(
             subject=str(tenant.id),
             extra_claims={
@@ -169,7 +194,8 @@ async def login(
         or not member.password_hash
         or not pwd_ctx.verify(payload.password, member.password_hash)
     ):
-        raise HTTPException(401, "Credenciais inválidas")
+        raise await _senha_errada(ip, payload.email)
+    await login_tentativas.registrar_acerto(ip, payload.email)
     return _entrar_como_membro(response, member, tier_session)
 
 
