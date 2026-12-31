@@ -17,7 +17,7 @@ import logging
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.auth import create_token
@@ -257,6 +257,139 @@ async def cloud_status(
     if len(body.message_ids) > 500:
         raise HTTPException(422, "no máximo 500 message_ids por chamada")
     return {"status": await disparo_oficial.status_dos_envios(db, body.tenant_id, body.message_ids)}
+
+
+# ─── Conversões do anúncio de WhatsApp (Meta CAPI for Business Messaging) — chamado pelo ERP (APP-731) ───
+# Fonte (lida em 31/12/2026): developers.facebook.com/documentation/ads-commerce/conversions-api/business-messaging
+# O ERP monta os eventos (etapa do funil + ctwa_clid); aqui só entram o que mora no Agent: o token do número e a
+# WABA. O conjunto de dados (dataset) é do CLIENTE: só é criado quando o ERP pede (`criar_dataset`, que ele só
+# manda com o envio da conta LIGADO). Nenhum dado pessoal: o evento leva só o ctwa_clid.
+_GRAPH_CONVERSOES = "https://graph.facebook.com/v23.0"
+_TEMPO_META = 25  # s por ida — o ERP espera 90 (até 3 idas)
+_DATASET_POR_WABA: dict[str, str] = {}  # o conjunto de dados de uma WABA não muda: 1 consulta por processo
+
+
+class CloudConversaoIn(BaseModel):
+    tenant_id: int
+    agent_id: int | None = None
+    events: list[dict]
+    criar_dataset: bool = False
+
+
+def _json_ou_vazio(r) -> dict:
+    try:
+        corpo = r.json()
+    except ValueError:
+        return {}
+    return corpo if isinstance(corpo, dict) else {}
+
+
+async def _dataset_da_waba(h, token: str, waba: str, criar: bool) -> tuple[str | None, int | None, dict | None]:
+    """(dataset_id, status_http do erro, corpo do erro). GET primeiro; POST (cria ou devolve o que existe) só com
+    `criar`."""
+    if waba in _DATASET_POR_WABA:
+        return _DATASET_POR_WABA[waba], None, None
+    r = await h.get(f"{_GRAPH_CONVERSOES}/{waba}/dataset", params={"access_token": token})
+    corpo = _json_ou_vazio(r)
+    if r.status_code != 200:
+        return None, r.status_code, corpo
+    ids = [str(d.get("id")) for d in (corpo.get("data") or []) if isinstance(d, dict) and d.get("id")]
+    if ids:
+        _DATASET_POR_WABA[waba] = ids[0]
+        return ids[0], None, None
+    if not criar:
+        return None, None, None
+    r = await h.post(f"{_GRAPH_CONVERSOES}/{waba}/dataset", params={"access_token": token})
+    corpo = _json_ou_vazio(r)
+    if r.status_code != 200 or not corpo.get("id"):
+        return None, r.status_code, corpo
+    _DATASET_POR_WABA[waba] = str(corpo["id"])
+    return str(corpo["id"]), None, None
+
+
+async def _cfg_conversao(db: AsyncSession, tenant_id: int, agent_id: int | None) -> tuple[str, str]:
+    if not agent_id:
+        # com 2+ números oficiais, `first()` sem ordem escolheria um diferente a cada chamada → eventos no
+        # conjunto de dados errado. Sem agente informado, só segue se houver exatamente um.
+        n = (
+            await db.execute(
+                select(func.count(TaConnector.id))
+                .join(TaAgent, TaConnector.agent_id == TaAgent.id)
+                .where(TaAgent.tenant_id == tenant_id, TaConnector.kind == "whatsapp_cloud",
+                       TaConnector.enabled.is_(True))
+            )
+        ).scalar_one()  # fmt: skip
+        if n > 1:
+            raise HTTPException(status.HTTP_409_CONFLICT, "o tenant tem mais de um número oficial: informe o agente")
+    conn = await _resolve_cloud_connector(db, tenant_id, agent_id)
+    cfg = json.loads(decrypt(conn.config_json_enc))
+    token, waba = cfg.get("token"), str(cfg.get("waba_id") or "")
+    if not token or not waba.isdigit():
+        raise HTTPException(status.HTTP_409_CONFLICT, "canal WhatsApp Oficial sem token ou sem waba_id")
+    return token, waba
+
+
+@router.get("/whatsapp-cloud/conversion-dataset")
+async def cloud_conversion_dataset(
+    tenant_id: int,
+    agent_id: int | None = None,
+    x_tier_integration_secret: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Só consulta: a WABA do tenant já tem conjunto de dados para conversões? (não cria nada)."""
+    import httpx
+
+    _check_secret(x_tier_integration_secret)
+    token, waba = await _cfg_conversao(db, tenant_id, agent_id)
+    async with httpx.AsyncClient(timeout=_TEMPO_META) as h:
+        dataset, st, corpo = await _dataset_da_waba(h, token, waba, criar=False)
+    erro = (corpo or {}).get("error") if isinstance(corpo, dict) else None
+    return {"waba_id": waba, "dataset_id": dataset, "erro": (erro or {}).get("message") if st else None}
+
+
+@router.post("/whatsapp-cloud/conversion-events")
+async def cloud_conversion_events(
+    body: CloudConversaoIn,
+    x_tier_integration_secret: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Repassa os eventos à Meta pelo conjunto de dados da WABA do tenant. Devolve SEMPRE o envelope
+    `{status_http, corpo, dataset_id}` com a resposta crua da Meta: quem decide repetir/recusar é o ERP."""
+    import httpx
+
+    _check_secret(x_tier_integration_secret)
+    if not body.events or len(body.events) > 1000:
+        raise HTTPException(422, "entre 1 e 1000 eventos por chamada")
+    token, waba = await _cfg_conversao(db, body.tenant_id, body.agent_id)
+    eventos = []
+    for ev in body.events:
+        if not isinstance(ev, dict):
+            raise HTTPException(422, "evento inválido")
+        ud = dict(ev.get("user_data") or {})
+        ud["whatsapp_business_account_id"] = waba  # a WABA é a do número do tenant, nunca a que veio de fora
+        eventos.append({**ev, "user_data": ud, "action_source": "business_messaging", "messaging_channel": "whatsapp"})
+    async with httpx.AsyncClient(timeout=_TEMPO_META) as h:
+        try:
+            dataset, st, corpo = await _dataset_da_waba(h, token, waba, criar=body.criar_dataset)
+        except httpx.HTTPError:
+            return {"status_http": None, "corpo": None, "dataset_id": None}  # nenhum evento saiu
+        if not dataset:
+            if st:
+                return {"status_http": st, "corpo": corpo, "dataset_id": None, "etapa": "dataset"}
+            raise HTTPException(status.HTTP_409_CONFLICT, "a WABA ainda não tem conjunto de dados de conversões")
+        try:
+            r = await h.post(
+                f"{_GRAPH_CONVERSOES}/{dataset}/events",
+                data={"data": json.dumps(eventos), "access_token": token},
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return {"status_http": None, "corpo": None, "dataset_id": dataset}  # não saiu: o ERP repete
+        except httpx.HTTPError:
+            # saiu e não voltou: a Meta pode ter gravado e NÃO deduplica neste canal → o ERP não repete
+            return {"status_http": None, "corpo": None, "dataset_id": dataset, "incerto": True}
+    resposta = _json_ou_vazio(r) or None
+    logger.info("[conversoes-wa] tenant=%s eventos=%s http=%s", body.tenant_id, len(eventos), r.status_code)
+    return {"status_http": r.status_code, "corpo": resposta, "dataset_id": dataset}
 
 
 class ProvisionIn(BaseModel):
